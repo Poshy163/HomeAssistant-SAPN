@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.1
+
+- Removed the Energy Dashboard fallback added in 0.5.0, and the `filled_from_dashboard` attribute. Tested against the portal, the dashboard serves each day no earlier than the detailed report: both carry the same load timestamps, and on 25 Nov 2026 the fallback ran every hour from 10:15 to 14:49 without finding the day the detailed report delivered at 15:49. It only added a second sign-in on late mornings. The hourly catch-up retries remain how late days arrive.
+- Kept from 0.5.0: the cache never replaces a complete day with an incomplete or coarser read, completeness is judged per day, and the parser reads the Energy Dashboard's CSV layout (useful when importing its "Download Data" file by hand).
+
+## 0.5.0
+
+- Yesterday from the Energy Dashboard. The portal's Energy Dashboard (`getMeterData`) has each day, half-hourly, from about 02:25 the next morning, while the detailed report the integration downloads lagged it by 9 to 20 hours in November 2026. When a run's download still lacks yesterday, the integration now reads the last three days from the dashboard to fill the gap. Dashboard days only fill missing or incomplete days; the 5-minute detailed report replaces them when it arrives, and a dashboard failure never fails the run. "Last successful import" lists the dates it filled under `filled_from_dashboard`.
+- The parser reads the dashboard's layout, which puts one extra number between the 48 readings and the quality flag.
+- Completeness is judged per day, so a half-hourly day counts as complete next to 5-minute days in the billing cycle, the bill report and ZeroHero.
+- A complete cached day is never replaced by an incomplete read, and a complete 5-minute day never by a half-hourly one.
+
+## 0.4.0
+
+- Critical peak events. GloBird pays $1/kWh for export during a critical peak event it announces, on top of the normal feed-in, and bills it as "Critical Peak - Export ($1/kWh)". Record an event with `sapn.add_critical_peak` (local start and end) and remove one with `sapn.remove_critical_peak`. The bill report, the cycle sensors and a new "Critical peak credit this cycle" sensor include it, and two new statistics (`export_critical_peak`, `critical_peak_credit`) feed the bill total. Adding or removing an event rebuilds the statistics from that day. The November 2026 invoice's 0.21 kWh critical peak export is what this reproduces.
+
+## 0.3.1
+
+- When a timed run finds yesterday still unpublished, try again every hour (up to 12 times) instead of waiting for the next run. In November 2026 SAPN missed the 10:15 run on four days out of ten, so yesterday's data and latest-day sensors sat 12 hours behind. The next timed run replaces a waiting retry, and a rejected password stops them.
+- NEM12 null data (quality `N` on a 300 record, or on a 400 record under a variable-quality day) is left out instead of being read as zero use, so a day with gaps counts as incomplete. Estimated and substituted reads are kept as before.
+
 ## 0.3.0
 
 - Add 12 billing-cycle sensors for metered import and export, tariff bands, paid and unpaid export, super export, charges and credits.

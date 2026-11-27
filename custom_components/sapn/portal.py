@@ -47,6 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://customer.portal.sapowernetworks.com.au/meterdata/"
 SERVICE_BASE = "https://customer.portal.sapowernetworks.com.au/"
 LOGIN_PAGE = "CADSiteLogin"
+GMT_FORMAT = "%a, %d %b %Y %H:%M:%S GMT"
 FORM_PREFIX = "loginPage:SiteTemplate:siteLogin:loginComponent:loginForm"
 VIEW_STATE = "com.salesforce.visualforce.ViewState"
 VIEW_STATE_MAC = "com.salesforce.visualforce.ViewStateMAC"
@@ -273,12 +274,11 @@ class SapnPortal:
 
     def download_nem12(self, nmi: str, start: date, end: date) -> str:
         """Return raw NEM12 text for an NMI and date range."""
-        fmt = "%a, %d %b %Y %H:%M:%S GMT"
         request = [
             nmi,
             "SAPN",
-            datetime.combine(start, time()).strftime(fmt),
-            datetime.combine(end, time()).strftime(fmt),
+            datetime.combine(start, time()).strftime(GMT_FORMAT),
+            datetime.combine(end, time()).strftime(GMT_FORMAT),
             "Customer Access NEM12",
             "Detailed Report (CSV)",
             0,

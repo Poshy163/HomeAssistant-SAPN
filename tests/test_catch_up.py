@@ -1,0 +1,104 @@
+"""Timed runs retry hourly while SAPN has not published yesterday yet."""
+
+from datetime import timedelta
+from unittest.mock import patch
+
+import pytest
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+from custom_components.sapn.const import CATCH_UP_RETRIES, CONF_NMI, CONF_RUN_TIMES, DOMAIN
+from custom_components.sapn.portal import SapnAuthError
+
+from .test_import import FETCH, NMI, slice_nem12
+
+DATA_UP_TO = "sensor.sapn_meter_20012345678_data_up_to"
+
+
+@pytest.fixture
+async def entry(hass, freezer):
+    await hass.config.async_set_time_zone("Australia/Adelaide")
+    # 12:30 in Adelaide, 13:00 on NEM12 date 29 Sep: yesterday is NEM12 28 Sep.
+    freezer.move_to("2026-09-29T03:00:00+00:00")
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=NMI[:10], title=f"SAPN {NMI}",
+        data={CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw", CONF_NMI: NMI},
+        options={CONF_RUN_TIMES: "03:00"},  # keep the timed runs out of these tests' way
+    )
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    return config_entry
+
+
+@pytest.fixture
+def behind(nem12_text) -> str:
+    """Data up to NEM12 27 Sep: yesterday (28 Sep) not published yet."""
+    return slice_nem12(nem12_text, last="20260927")
+
+
+async def advance(hass, freezer, seconds: int) -> None:
+    freezer.tick(timedelta(seconds=seconds))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await async_wait_recording_done(hass)
+
+
+async def test_retries_hourly_until_yesterday_arrives(hass, entry, freezer, behind, nem12_text):
+    with patch(FETCH, side_effect=[behind, behind, nem12_text]) as fetch:
+        await advance(hass, freezer, 121)  # start-up run: still behind
+        assert fetch.call_count == 1
+        assert entry.runtime_data.missing_yesterday()
+        await advance(hass, freezer, 3600)  # first retry: still behind
+        assert fetch.call_count == 2
+        await advance(hass, freezer, 3600)  # second retry: yesterday is in
+        assert fetch.call_count == 3
+        await advance(hass, freezer, 3600)
+        assert fetch.call_count == 3
+    assert not entry.runtime_data.missing_yesterday()
+    assert hass.states.get(DATA_UP_TO).state == "2026-09-29T14:00:00+00:00"
+
+
+async def test_no_retry_when_up_to_date(hass, entry, freezer, nem12_text):
+    with patch(FETCH, return_value=nem12_text) as fetch:
+        await advance(hass, freezer, 121)
+        await advance(hass, freezer, 3600)
+    assert fetch.call_count == 1
+
+
+async def test_retries_stop_at_the_limit(hass, entry, freezer, behind):
+    with patch(FETCH, return_value=behind) as fetch:
+        await advance(hass, freezer, 121)
+        for _ in range(CATCH_UP_RETRIES + 2):
+            await advance(hass, freezer, 3600)
+    assert fetch.call_count == 1 + CATCH_UP_RETRIES
+
+
+async def test_rejected_login_is_not_retried(hass, entry, freezer):
+    with patch(FETCH, side_effect=SapnAuthError("rejected")) as fetch:
+        await advance(hass, freezer, 121)
+        await advance(hass, freezer, 3600)
+    assert fetch.call_count == 1
+
+
+async def test_a_timed_run_replaces_the_waiting_retry(hass, entry, freezer, behind):
+    coordinator = entry.runtime_data
+    with patch(FETCH, return_value=behind) as fetch:
+        await advance(hass, freezer, 121)  # 12:32: behind, retry due 13:32
+        await advance(hass, freezer, 600)  # 12:42
+        await coordinator.async_scheduled_fetch()  # a timed run: retry now due 13:42
+        await async_wait_recording_done(hass)
+        assert fetch.call_count == 2
+        await advance(hass, freezer, 3060)  # 13:33: the old retry must not fire
+        assert fetch.call_count == 2
+        await advance(hass, freezer, 600)  # 13:43
+        assert fetch.call_count == 3
+
+
+async def test_unload_cancels_the_waiting_retry(hass, entry, freezer, behind):
+    with patch(FETCH, return_value=behind) as fetch:
+        await advance(hass, freezer, 121)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await advance(hass, freezer, 3600)
+    assert fetch.call_count == 1

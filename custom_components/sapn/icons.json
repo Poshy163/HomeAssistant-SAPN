@@ -13,6 +13,9 @@
       "zerohero_this_cycle": {
         "default": "mdi:cash-plus"
       },
+      "critical_peak_credit_this_cycle": {
+        "default": "mdi:flash-alert"
+      },
       "data_through": {
         "default": "mdi:database-clock"
       },
@@ -30,6 +33,12 @@
     },
     "bill_report": {
       "service": "mdi:receipt-text"
+    },
+    "add_critical_peak": {
+      "service": "mdi:flash-alert"
+    },
+    "remove_critical_peak": {
+      "service": "mdi:flash-off"
     }
   }
 }

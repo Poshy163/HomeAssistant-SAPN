@@ -1,8 +1,15 @@
 """Minimal NEM12 (AEMO meter data file format) interval parser.
 
 Only the records needed for energy interval data are read: 100 (header),
-200 (channel), 300 (interval values) and 900 (end). Reactive channels such as
-kVArh are skipped. A later 300 record for the same date replaces an earlier one.
+200 (channel), 300 (interval values), 400 (interval quality) and 900 (end).
+Reactive channels such as kVArh are skipped. A later 300 record for the same
+date replaces an earlier one.
+
+Null data (quality "N") means the meter supplied nothing for those intervals,
+even though the file still carries a value, usually 0. A 300 record flagged N,
+or a 400 record flagged N under a 300 record of variable quality (V), leaves
+its intervals out, so a day with null intervals reads as incomplete rather than
+as a day of zero use. Actual, estimated and substituted reads are all kept.
 """
 
 from __future__ import annotations
@@ -38,6 +45,8 @@ def parse_nem12(text: str) -> list[Channel]:
     """
     channels: dict[tuple[str, str, int], Channel] = {}
     current: tuple[Channel, float] | None = None
+    # The channel, date and interval count the next 400 records refer to.
+    last_day: tuple[Channel, datetime, int] | None = None
     saw_header = saw_channel = False
     first_record: str | None = None
     for row in csv.reader(io.StringIO(text)):
@@ -56,6 +65,7 @@ def parse_nem12(text: str) -> list[Channel]:
             if len(row) < 9:
                 raise Nem12Error("Malformed 200 record")
             saw_channel = True
+            last_day = None
             factor = UOM_TO_KWH.get(row[7].strip().upper())
             try:
                 interval = int(row[8])
@@ -67,7 +77,10 @@ def parse_nem12(text: str) -> list[Channel]:
             key = (row[1].strip(), row[4].strip().upper(), interval)
             channel = channels.setdefault(key, Channel(key[0], key[1], interval))
             current = (channel, factor)
-        elif record == "300" and current is not None:
+        elif record == "300":
+            last_day = None
+            if current is None:
+                continue
             channel, factor = current
             count = 1440 // channel.interval_minutes
             try:
@@ -77,11 +90,35 @@ def parse_nem12(text: str) -> list[Channel]:
             values = row[2 : 2 + count]
             if len(values) < count:
                 raise Nem12Error(f"300 record for {row[1]} has {len(values)} of {count} values")
+            # The CSV from the portal's Energy Dashboard ("Download Data") puts one
+            # extra number between the readings and the quality flag, so take the
+            # first field after them that isn't a number.
+            quality = next(
+                (field.strip().upper() for field in row[2 + count : 4 + count]
+                 if field.strip()[:1].isalpha()),
+                "",
+            )
+            if quality.startswith("N"):
+                _drop(channel, day, 0, count)
+                continue
             step = timedelta(minutes=channel.interval_minutes)
             for index, raw in enumerate(values):
                 raw = raw.strip()
                 if raw:
                     channel.values[day + index * step] = float(raw) * factor
+            last_day = (channel, day, count)
+        elif record == "400":
+            if last_day is None:
+                continue
+            channel, day, count = last_day
+            try:
+                first, last = int(row[1]), int(row[2])
+            except (IndexError, ValueError) as err:
+                raise Nem12Error(f"Malformed 400 record {row[:4]}") from err
+            quality = row[3].strip().upper() if len(row) > 3 else ""
+            if quality.startswith("N"):
+                # StartInterval and EndInterval are 1-based and inclusive.
+                _drop(channel, day, max(first, 1) - 1, min(last, count))
         elif record == "900":
             break
     if not saw_header and not saw_channel:
@@ -91,6 +128,13 @@ def parse_nem12(text: str) -> list[Channel]:
             f"Not NEM12 data: no 100 or 200 record (first field {first_record[:20]!r})"
         )
     return list(channels.values())
+
+
+def _drop(channel: Channel, day: datetime, first: int, stop: int) -> None:
+    """Forget intervals [first, stop) of one day: the meter supplied no data."""
+    step = timedelta(minutes=channel.interval_minutes)
+    for index in range(first, stop):
+        channel.values.pop(day + index * step, None)
 
 
 def nmis_match(wanted: str, found: str) -> bool:

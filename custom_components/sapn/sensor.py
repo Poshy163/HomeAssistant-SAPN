@@ -22,7 +22,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import SapnConfigEntry
 from .const import CURRENCY, DOMAIN, ZEROHERO_MAX_KWH_PER_HOUR, ZEROHERO_WINDOW
 from .coordinator import SapnCoordinator, SapnStatus
-from .tariff import cents
+from .tariff import CRITICAL_PEAK_LINE, cents
 
 
 def _bill_attributes(report: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -78,6 +78,17 @@ def _cycle_period_attributes(status: SapnStatus) -> dict[str, Any] | None:
     return {
         key: status.cycle[key]
         for key in ("cycle_start", "cycle_end", "data_to", "days", "incomplete_days")
+    }
+
+
+def _critical_peak_attributes(status: SapnStatus) -> dict[str, Any] | None:
+    attributes = _cycle_period_attributes(status)
+    if attributes is None or status.cycle is None:
+        return attributes
+    return {
+        **attributes,
+        "export_kwh": status.cycle["critical_peak"]["export_kwh"],
+        "events": status.cycle["critical_peak"]["events"],
     }
 
 
@@ -200,6 +211,17 @@ SENSORS = (
             ("supply_charge_this_cycle", ("Daily Charge",), 1),
             ("zerohero_credit_this_cycle", ("ZeroHero",), -1),
         )
+    ),
+    SapnSensorDescription(
+        key="critical_peak_credit_this_cycle",
+        translation_key="critical_peak_credit_this_cycle",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY,
+        suggested_display_precision=2,
+        value_fn=partial(
+            _cycle_line_value, descriptions=(CRITICAL_PEAK_LINE,), field="total", multiplier=-1
+        ),
+        attributes_fn=_critical_peak_attributes,
     ),
     SapnSensorDescription(
         key="latest_complete_day",
@@ -336,7 +358,7 @@ class SapnSensor(CoordinatorEntity[SapnCoordinator], SensorEntity):
     # Invoice lines and date lists are for cards, not for history.
     _unrecorded_attributes = frozenset(
         {
-            "lines", "zerohero_earned", "zerohero_missed", "earned", "missed",
+            "lines", "zerohero_earned", "zerohero_missed", "earned", "missed", "events",
             "import_by_hour", "export_by_hour", "import_by_half_hour", "export_by_half_hour",
         }
     )

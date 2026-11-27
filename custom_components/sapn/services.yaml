@@ -36,3 +36,30 @@ bill_report:
       required: true
       selector:
         date:
+add_critical_peak:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: sapn
+    start:
+      required: true
+      example: "2026-12-10 17:00:00"
+      selector:
+        datetime:
+    end:
+      required: true
+      example: "2026-12-10 20:00:00"
+      selector:
+        datetime:
+remove_critical_peak:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: sapn
+    start:
+      required: true
+      example: "2026-12-10 17:00:00"
+      selector:
+        datetime:

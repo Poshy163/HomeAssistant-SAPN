@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 
 from .const import CONF_RUN_TIMES, DEFAULT_RUN_TIMES, DOMAIN, STARTUP_DELAY_SECONDS
 from .coordinator import SapnCoordinator, parse_run_times
@@ -36,6 +37,9 @@ ATTR_ENTRY = "config_entry_id"
 SERVICE_FETCH = "fetch"
 SERVICE_IMPORT_FILE = "import_file"
 SERVICE_BILL_REPORT = "bill_report"
+SERVICE_ADD_CRITICAL_PEAK = "add_critical_peak"
+SERVICE_REMOVE_CRITICAL_PEAK = "remove_critical_peak"
+MAX_CRITICAL_PEAK = timedelta(hours=24)
 
 FETCH_SCHEMA = vol.Schema(
     {
@@ -53,6 +57,16 @@ BILL_REPORT_SCHEMA = vol.Schema(
         vol.Required("start_date"): cv.date,
         vol.Required("end_date"): cv.date,
     }
+)
+ADD_CRITICAL_PEAK_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Required("start"): cv.datetime,
+        vol.Required("end"): cv.datetime,
+    }
+)
+REMOVE_CRITICAL_PEAK_SCHEMA = vol.Schema(
+    {vol.Optional(ATTR_ENTRY): cv.string, vol.Required("start"): cv.datetime}
 )
 
 
@@ -108,6 +122,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         report: dict[str, Any] = await coordinator.async_bill_report(first, last)
         return report
 
+    async def add_critical_peak(call: ServiceCall) -> None:
+        coordinator = _coordinator(hass, call)
+        start = dt_util.as_utc(call.data["start"])
+        end = dt_util.as_utc(call.data["end"])
+        if end <= start:
+            raise ServiceValidationError("end must be after start")
+        if end - start > MAX_CRITICAL_PEAK:
+            raise ServiceValidationError("A critical peak event lasts at most 24 hours")
+        await coordinator.async_set_critical_peak(start, end, add=True)
+
+    async def remove_critical_peak(call: ServiceCall) -> None:
+        coordinator = _coordinator(hass, call)
+        try:
+            await coordinator.async_set_critical_peak(call.data["start"], None, add=False)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+
     hass.services.async_register(DOMAIN, SERVICE_FETCH, fetch, schema=FETCH_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_IMPORT_FILE, import_file, schema=IMPORT_FILE_SCHEMA
@@ -118,6 +149,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         bill_report,
         schema=BILL_REPORT_SCHEMA,
         supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_ADD_CRITICAL_PEAK, add_critical_peak, schema=ADD_CRITICAL_PEAK_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_REMOVE_CRITICAL_PEAK,
+        remove_critical_peak,
+        schema=REMOVE_CRITICAL_PEAK_SCHEMA,
     )
     return True
 
@@ -132,9 +172,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SapnConfigEntry) -> bool
     @callback
     def _scheduled_run(_now: datetime | None = None) -> None:
         entry.async_create_background_task(
-            hass, coordinator.async_fetch(), f"{DOMAIN} scheduled fetch"
+            hass, coordinator.async_scheduled_fetch(), f"{DOMAIN} scheduled fetch"
         )
 
+    entry.async_on_unload(coordinator.async_cancel_catch_up)
     for slot in parse_run_times(entry.options.get(CONF_RUN_TIMES, DEFAULT_RUN_TIMES)):
         entry.async_on_unload(
             async_track_time_change(

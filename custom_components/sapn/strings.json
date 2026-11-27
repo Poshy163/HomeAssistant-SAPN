@@ -70,6 +70,7 @@
       "export_credit_this_cycle": { "name": "Export credit this cycle" },
       "supply_charge_this_cycle": { "name": "Supply charge this cycle" },
       "zerohero_credit_this_cycle": { "name": "ZeroHero credit this cycle" },
+      "critical_peak_credit_this_cycle": { "name": "Critical peak credit this cycle" },
       "latest_complete_day": { "name": "Latest complete day" },
       "import_latest_day": { "name": "Grid import latest day" },
       "export_latest_day": { "name": "Grid export latest day" },
@@ -147,6 +148,38 @@
         "end_date": {
           "name": "End date",
           "description": "Last day of the billing period."
+        }
+      }
+    },
+    "add_critical_peak": {
+      "name": "Add critical peak event",
+      "description": "Record a GloBird critical peak event. Export during it earns $1/kWh on top of the normal feed-in, and the statistics are rebuilt from that day. Adding an event with the same start replaces it.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Meter",
+          "description": "Needed only with more than one SAPN meter."
+        },
+        "start": {
+          "name": "Start",
+          "description": "When the event starts, in local time."
+        },
+        "end": {
+          "name": "End",
+          "description": "When the event ends, in local time."
+        }
+      }
+    },
+    "remove_critical_peak": {
+      "name": "Remove critical peak event",
+      "description": "Delete a recorded critical peak event and rebuild the statistics from that day.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Meter",
+          "description": "Needed only with more than one SAPN meter."
+        },
+        "start": {
+          "name": "Start",
+          "description": "The start time of the event to remove, in local time."
         }
       }
     }

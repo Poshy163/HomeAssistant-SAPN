@@ -59,6 +59,7 @@ Sensors per meter:
 | Peak import, Free offpeak import, Shoulder import this cycle | Import split into the three tariff bands. |
 | Paid export, Unpaid export, Super export this cycle | Export in the paid and unpaid windows, and the quantity eligible for the super export top-up. Super export overlaps paid export. |
 | Import cost, Export credit, Supply charge, ZeroHero credit this cycle | Individual invoice components in AUD. Credits are positive amounts to subtract from the charges. |
+| Critical peak credit this cycle | The $1/kWh credit for export during recorded critical peak events. Attributes list the cycle's events and the export they earned on. |
 | Latest complete day | The newest finished NEM12 date with every import and export interval present. |
 | Grid import, Grid export, Cost latest day | Metered totals and net cost for that date, including supply and credits. |
 | ZeroHero latest day, ZeroHero grid draw latest day | Earned, missed or pending, and the grid draw in the local 6pm to 9pm window. Attributes include the date, threshold, and hourly and half-hourly evidence. |
@@ -66,7 +67,7 @@ Sensors per meter:
 
 The billing-cycle sensors stay unknown until you set **Billing cycle start** under **Configure**. The latest-day sensors work without a cycle setting and retain the last complete day while newer data is still arriving. Their date and period attributes show exactly which published day they cover, including daylight saving.
 
-These sensors are snapshots of published meter data, rather than live power readings. They update after an import and when the integration loads its cache. Daily costs are rounded separately, so adding them can differ by a few cents from pricing the whole billing period at once. The existing 13 external statistics remain the source for historical energy charts and the Energy Dashboard; snapshots do not create a second set of accumulating statistics. See [Home Assistant's sensor guidance](https://developers.home-assistant.io/docs/core/entity/sensor/) for state-class semantics.
+These sensors are snapshots of published meter data, rather than live power readings. They update after an import and when the integration loads its cache. Daily costs are rounded separately, so adding them can differ by a few cents from pricing the whole billing period at once. The existing 15 external statistics remain the source for historical energy charts and the Energy Dashboard; snapshots do not create a second set of accumulating statistics. See [Home Assistant's sensor guidance](https://developers.home-assistant.io/docs/core/entity/sensor/) for state-class semantics.
 
 ## Actions
 
@@ -75,14 +76,29 @@ These sensors are snapshots of published meter data, rather than live power read
 | `sapn.fetch` | Downloads and imports from `start_date`, or re-imports the last few days. `download: false` rebuilds from stored data. |
 | `sapn.import_file` | Imports a NEM12 CSV you downloaded yourself. Put it under `/media` (the Samba `media` share). |
 | `sapn.bill_report` | Returns GloBird's invoice lines, GST and ZeroHero days for any period, rebuilt from stored data. |
+| `sapn.add_critical_peak` | Records a GloBird critical peak event from `start` to `end` (local time) and rebuilds the statistics from that day. The same start replaces an event. |
+| `sapn.remove_critical_peak` | Deletes the event that starts at `start` and rebuilds from that day. |
+
+### Critical peak events
+
+GloBird occasionally announces a critical peak event and pays $1/kWh for anything you export during it, on top of the normal feed-in. The invoice shows it as "Critical Peak - Export ($1/kWh)". The times are announced per event, so SAPN's data can't reveal them: add each one with `sapn.add_critical_peak`, before or after it happens. Export in 5-minute intervals that start inside the event counts. Events are kept with the interval cache, and `sapn.bill_report` lists the ones in a period under `critical_peak`.
+
+```yaml
+action: sapn.add_critical_peak
+data:
+  start: "2026-12-10 17:00:00"
+  end: "2026-12-10 20:00:00"
+```
 
 ## Schedule and settings
 
-It runs two minutes after start-up and at 10:15 and 22:15, re-importing the last 7 days each time so SAPN's corrections replace estimated reads. **Configure** changes the times, the re-import window and the billing cycle. For the cycle, enter any bill's start date and the cycle length; GloBird bills every 28 days. It keeps 400 days of interval data in `.storage`, so reports and rebuilds need no download.
+It runs two minutes after start-up and at 10:15 and 22:15, re-importing the last 7 days each time so SAPN's corrections replace estimated reads. SAPN publishes yesterday at no fixed time, often well into the day, so when a run finds yesterday still missing it tries again every hour, up to 12 times, until it arrives; the next timed run replaces any retry still waiting, and a rejected password stops the retries. (The portal's Energy Dashboard is no faster: it serves each day from the same store at the same time.) **Configure** changes the times, the re-import window and the billing cycle. For the cycle, enter any bill's start date and the cycle length; GloBird bills every 28 days. It keeps 400 days of interval data in `.storage`, so reports and rebuilds need no download.
 
 If SAPN rejects the stored password, Home Assistant raises a repair asking you to sign in again. Home Assistant keeps the password in the config entry, as it does for every integration that signs in to a cloud account, so give SAPN a password you use nowhere else.
 
 Rates and windows live in `custom_components/sapn/const.py`. Edit them when GloBird changes the plan. Windows follow local clock time, so daylight saving needs no change unless GloBird moves the windows. Your bill labels the free window "Offpeak Usage - Step 1"; if a Step 2 line appears, GloBird has capped it and `const.py` needs the cap.
+
+Intervals the meter flags as null data (NEM12 quality `N`) are left out rather than read as zero use, so a day with gaps counts as incomplete until SAPN fills them in.
 
 GloBird bills whole NEM12 dates, midnight to midnight in NEM time: 23:30 to 23:30 in Adelaide, or 00:30 to 00:30 during daylight saving. `sapn.bill_report` uses the same dates and works from the raw intervals. Home Assistant keeps hourly statistics on UTC hours, which line up with NEM12 dates, so the statistics can be summed over exactly the same period.
 

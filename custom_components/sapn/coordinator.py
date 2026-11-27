@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CATCH_UP_DELAY_SECONDS,
+    CATCH_UP_RETRIES,
     CONF_CYCLE_DAYS,
     CONF_CYCLE_START,
     CONF_DAYS_BACK,
@@ -39,7 +41,6 @@ from .tariff import (
     floor_hour,
     hourly_increments,
     local_midnight,
-    nem_date,
     price_intervals,
 )
 
@@ -47,6 +48,32 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def day_complete(entry: dict[str, Any]) -> bool:
+    """Every interval of the day has an import or an export value."""
+    count = 1440 // entry["step"]
+    return (
+        len(entry["imp"]) == count
+        and len(entry["exp"]) == count
+        and all(imp is not None or exp is not None for imp, exp in zip(entry["imp"], entry["exp"], strict=True))
+    )
+
+
+def replaces(new: dict[str, Any], old: dict[str, Any] | None) -> bool:
+    """Whether a freshly read day should replace the cached one.
+
+    A complete day is never given up for an incomplete one, and a complete
+    5-minute day is never given up for a coarser copy (a half-hourly NEM12
+    file imported by hand). Otherwise the newer read wins, so SAPN's
+    corrections still land.
+    """
+    if old is None:
+        return True
+    new_complete, old_complete = day_complete(new), day_complete(old)
+    if new_complete != old_complete:
+        return new_complete
+    return new["step"] <= old["step"]
 
 
 def parse_run_times(value: str) -> list[time]:
@@ -94,6 +121,9 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         )
         self._days: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
+        self._catch_up: CALLBACK_TYPE | None = None
+        self._login_rejected = False
+        self._critical_peaks: list[tuple[datetime, datetime]] = []  # UTC
 
     @property
     def days_back(self) -> int:
@@ -115,6 +145,12 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
     async def async_load(self) -> None:
         stored = await self._store.async_load() or {}
         self._days = stored.get("days", {})
+        self._critical_peaks = sorted(
+            (dt_util.as_utc(start), dt_util.as_utc(end))
+            for event in stored.get("critical_peaks", [])
+            if (start := dt_util.parse_datetime(event["start"]))
+            and (end := dt_util.parse_datetime(event["end"]))
+        )
         if last := stored.get("last_success"):
             self.status.last_success = dt_util.parse_datetime(last)
         self.status.data_through = self._data_through()
@@ -142,16 +178,25 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
                 "last_success": self.status.last_success.isoformat()
                 if self.status.last_success
                 else None,
+                "critical_peaks": [
+                    {"start": start.isoformat(), "end": end.isoformat()}
+                    for start, end in self._critical_peaks
+                ],
             }
         )
 
     def _ingest(self, text: str) -> tuple[date, date]:
-        """Merge NEM12 text into the cache. Returns the NEM12 date range."""
+        """Merge NEM12 text into the cache. Returns the NEM12 date range.
+
+        A cached day is replaced only when the new read is at least as good
+        (see `replaces`), so a partial re-download never undoes a full day.
+        """
         days = nem12_days(parse_nem12(text), self.nmi, IMPORT_SUFFIX, EXPORT_SUFFIX)
         if not days:
             raise Nem12Error("The NEM12 data held no intervals for this NMI")
         for day, entry in days.items():
-            self._days[day.isoformat()] = entry
+            if replaces(entry, self._days.get(day.isoformat())):
+                self._days[day.isoformat()] = entry
         return min(days), max(days)
 
     def _intervals(
@@ -190,14 +235,17 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         intervals = self._intervals(previous_start - timedelta(days=2), None)
         if not intervals:
             return None, None, None
-        priced = price_intervals(intervals, local_tz)
-        counts = Counter(nem_date(interval.utc) for interval in priced.intervals)
-        per_day = int(round(timedelta(days=1) / priced.step))
+        priced = price_intervals(intervals, local_tz, self._critical_peaks)
+        # Each cached date knows its own interval length (5-minute downloads,
+        # or half hours from a file imported by hand), so judge completeness per date.
+        complete = {
+            date.fromisoformat(day_iso) for day_iso, entry in self._days.items() if day_complete(entry)
+        }
         last_complete = next(
             (
                 day
                 for day in (today - timedelta(days=n) for n in range(2 * length + 1))
-                if counts.get(day, 0) >= per_day
+                if day in complete
             ),
             None,
         )
@@ -239,7 +287,9 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
                 if any(len(cached[channel]) != count for channel in ("imp", "exp")):
                     continue
                 intervals.extend(self._intervals(neighbour, neighbour))
-            report = bill_report(price_intervals(intervals, local_tz), day, day)
+            report = bill_report(
+                price_intervals(intervals, local_tz, self._critical_peaks), day, day
+            )
             report["period_start"] = (
                 datetime.combine(day, time(), NEM_TIME).astimezone(local_tz).isoformat()
             )
@@ -284,12 +334,14 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
                     self._ingest(text)
                 await self._async_import_from(start, local_tz)
             except SapnAuthError as err:
+                self._login_rejected = True
                 self.status.error = f"SAPN rejected the login: {err}"
                 self.config_entry.async_start_reauth(self.hass)
             except (SapnError, Nem12Error, ValueError) as err:
                 self.status.error = str(err)
                 _LOGGER.warning("SAPN import failed: %s", err)
             else:
+                self._login_rejected = False
                 self.status.error = None
                 self.status.last_success = dt_util.utcnow()
             self.status.data_through = self._data_through()
@@ -297,6 +349,41 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
             await self._async_update_cycles()
             self.async_set_updated_data(self.status)
             return self.status
+
+    def missing_yesterday(self) -> bool:
+        """True while the data stops before today's NEM12 date begins."""
+        today = dt_util.utcnow().astimezone(NEM_TIME).date()
+        through = self.status.data_through
+        return through is None or through < datetime.combine(today, time(), NEM_TIME)
+
+    async def async_scheduled_fetch(self, retries: int = CATCH_UP_RETRIES) -> None:
+        """A timed run. While yesterday is still missing, try again every hour."""
+        self.async_cancel_catch_up()
+        await self.async_fetch()
+        if retries <= 0 or self._login_rejected or not self.missing_yesterday():
+            return
+        _LOGGER.debug(
+            "SAPN data ends at %s; trying again in %d s (%d retries left)",
+            self.status.data_through, CATCH_UP_DELAY_SECONDS, retries,
+        )
+
+        @callback
+        def _retry(_now: datetime) -> None:
+            self._catch_up = None
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_scheduled_fetch(retries - 1), f"{DOMAIN} catch-up fetch"
+            )
+
+        # A run that finished while this one waited on the lock may have queued a retry.
+        self.async_cancel_catch_up()
+        self._catch_up = async_call_later(self.hass, CATCH_UP_DELAY_SECONDS, _retry)
+
+    @callback
+    def async_cancel_catch_up(self) -> None:
+        """Drop a retry that has not started yet."""
+        if self._catch_up is not None:
+            self._catch_up()
+            self._catch_up = None
 
     async def async_import_text(self, text: str) -> SapnStatus:
         """Import a NEM12 file the user downloaded themselves."""
@@ -323,7 +410,7 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         intervals = self._intervals(start - timedelta(days=2), None)
         if not intervals:
             raise SapnError(f"No cached SAPN data from {start}")
-        priced = price_intervals(intervals, local_tz)
+        priced = price_intervals(intervals, local_tz, self._critical_peaks)
         increments = hourly_increments(priced, local_tz)
         first_row = floor_hour(local_midnight(start, local_tz))
         first_full = ceil_hour(intervals[0][0])
@@ -340,6 +427,41 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         """Rebuild a billing period from the cache."""
         local_tz = dt_util.get_default_time_zone()
         intervals = self._intervals(first - timedelta(days=1), last + timedelta(days=1))
-        report = bill_report(price_intervals(intervals, local_tz), first, last)
+        report = bill_report(
+            price_intervals(intervals, local_tz, self._critical_peaks), first, last
+        )
         report["nmi"] = self.nmi
         return report
+
+    @property
+    def critical_peaks(self) -> list[tuple[datetime, datetime]]:
+        """Stored critical peak events, oldest first, as UTC (start, end)."""
+        return list(self._critical_peaks)
+
+    async def async_set_critical_peak(
+        self, start: datetime, end: datetime | None, *, add: bool
+    ) -> None:
+        """Add (or replace) or remove the event starting at `start`, then rebuild.
+
+        Naive times are local. The statistics are re-imported from the event's
+        local date so its credit lands in history; an event still in the future
+        has nothing to rebuild yet and is priced as the data arrives.
+        """
+        start = dt_util.as_utc(start)
+        async with self._lock:
+            events = [event for event in self._critical_peaks if event[0] != start]
+            if add:
+                if end is None or dt_util.as_utc(end) <= start:
+                    raise ValueError("A critical peak event must end after it starts")
+                events.append((start, dt_util.as_utc(end)))
+            elif len(events) == len(self._critical_peaks):
+                raise ValueError(f"No critical peak event starts at {start.isoformat()}")
+            self._critical_peaks = sorted(events)
+            local_tz = dt_util.get_default_time_zone()
+            try:
+                await self._async_import_from(start.astimezone(local_tz).date(), local_tz)
+            except SapnError as err:
+                _LOGGER.debug("Critical peak event saved; nothing to re-import yet: %s", err)
+            await self._async_save()
+            await self._async_update_cycles()
+            self.async_set_updated_data(self.status)

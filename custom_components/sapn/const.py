@@ -21,6 +21,12 @@ NEM_TIME: Final = timezone(timedelta(hours=10), "AEST")
 DEFAULT_DAYS_BACK: Final = 7
 DEFAULT_RUN_TIMES: Final = "10:15,22:15"
 STARTUP_DELAY_SECONDS: Final = 120
+# SAPN publishes yesterday at no fixed time: in November 2026 it missed the 10:15
+# run on four days out of ten and waited for 22:15. A timed run that still lacks
+# yesterday tries again every hour, up to 12 times (the gap between the default
+# runs). The next timed run replaces any retry still waiting.
+CATCH_UP_DELAY_SECONDS: Final = 3600
+CATCH_UP_RETRIES: Final = 12
 DEFAULT_CYCLE_DAYS: Final = 28
 
 STORE_VERSION: Final = 1
@@ -43,6 +49,10 @@ ZEROHERO_WINDOW: Final = (18, 21)
 # Averaged over the window: a night earns under 0.03 kWh/hour x 3 hours = 0.09 kWh.
 ZEROHERO_MAX_KWH_PER_HOUR: Final = 0.03
 ZEROHERO_CREDIT: Final = 1.00
+# Critical peak events: GloBird pays this per kWh exported during an event it
+# announces, on top of the normal feed-in lines ("Critical Peak - Export ($1/kWh)").
+# Events have no fixed times, so they are entered with sapn.add_critical_peak.
+CRITICAL_PEAK_EXPORT_RATE: Final = 1.00
 GST_DIVISOR: Final = 1.1
 
 CURRENCY: Final = "AUD"
@@ -55,12 +65,14 @@ ENERGY_STATS: Final = {
     "export_4pm_11pm": "feed-in 4pm-11pm",
     "export_11pm_4pm": "feed-in 11pm-4pm",
     "export_super": "super export top-up",
+    "export_critical_peak": "critical peak export",
 }
 MONEY_STATS: Final = {
     "import_cost": "import cost",
     "export_credit": "export credit",
     "supply_charge": "supply charge",
     "zerohero_credit": "ZeroHero credit",
+    "critical_peak_credit": "critical peak credit",
     "bill_total": "bill total",
 }
 ALL_STATS: Final = (*ENERGY_STATS, *MONEY_STATS)

@@ -5,8 +5,10 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.sapn.const import DOMAIN
+from custom_components.sapn.portal import SapnError
 from custom_components.sapn.sensor import SENSORS
 
 from .test_cycles import PREFIX, _setup
@@ -37,7 +39,9 @@ async def test_cycle_components_add_up_to_invoice(hass, freezer, nem12_text):
     assert value("bill_this_cycle") == pytest.approx(
         value("import_cost_this_cycle") + value("supply_charge_this_cycle")
         - value("export_credit_this_cycle") - value("zerohero_credit_this_cycle")
+        - value("critical_peak_credit_this_cycle")
     )
+    assert value("critical_peak_credit_this_cycle") == 0.0
     bill = _state(hass, "bill_this_cycle")
     for suffix, description in (
         ("peak_import_this_cycle", "Peak Usage"),
@@ -116,7 +120,13 @@ async def test_latest_day_period_and_zerohero_follow_adelaide_dst(hass, freezer)
     imp[35] = 0.05
     imp[37] = 0.02
     coordinator._days = {"2026-10-05": {"step": 30, "imp": imp, "exp": [0.0] * 48}}
+    # Jumping a week ahead makes the start-up run due: run it now, off the network,
+    # rather than letting it fire against the real portal during teardown.
     freezer.move_to("2026-10-06T00:30:00+00:00")
+    with patch(FETCH, side_effect=SapnError("offline in tests")) as fetch:
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert fetch.called
     await coordinator._async_update_cycles()
     coordinator.async_set_updated_data(coordinator.status)
     await hass.async_block_till_done()

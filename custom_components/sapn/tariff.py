@@ -7,6 +7,7 @@ All interval timestamps passed in are timezone-aware UTC datetimes.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
@@ -14,6 +15,7 @@ from typing import Any
 
 from .const import (
     ALL_STATS,
+    CRITICAL_PEAK_EXPORT_RATE,
     FIT_RATE,
     FIT_WINDOW,
     GST_DIVISOR,
@@ -30,6 +32,7 @@ from .const import (
 )
 
 HOUR = timedelta(hours=1)
+CRITICAL_PEAK_LINE = "Critical Peak - Export ($1/kWh)"
 
 
 @dataclass(slots=True)
@@ -63,6 +66,26 @@ class PricedData:
     step: timedelta
     intervals: list[PricedInterval] = field(default_factory=list)
     zerohero: dict[date, ZeroHeroDay] = field(default_factory=dict)
+    critical_peaks: list[tuple[datetime, datetime]] = field(default_factory=list)  # local time
+
+
+def steps_by(
+    starts: Sequence[datetime], key: Callable[[datetime], date], fallback: timedelta
+) -> dict[date, timedelta]:
+    """The usual gap between interval starts within each group (day).
+
+    Cached days can mix 5-minute downloads with a hand-imported file's
+    half hours, so completeness is judged against each day's own step.
+    """
+    groups: dict[date, list[datetime]] = defaultdict(list)
+    for start in starts:
+        groups[key(start)].append(start)
+    steps: dict[date, timedelta] = {}
+    for group, times in groups.items():
+        times.sort()
+        gaps = Counter(b - a for a, b in zip(times, times[1:], strict=False))
+        steps[group] = gaps.most_common(1)[0][0] if gaps else fallback
+    return steps
 
 
 def floor_hour(moment: datetime) -> datetime:
@@ -83,13 +106,26 @@ def local_midnight(day: date, local_tz: tzinfo) -> datetime:
 
 
 def price_intervals(
-    intervals: list[tuple[datetime, float, float]], local_tz: tzinfo
+    intervals: list[tuple[datetime, float, float]],
+    local_tz: tzinfo,
+    critical_peaks: Sequence[tuple[datetime, datetime]] = (),
 ) -> PricedData:
-    """Classify and price (utc_start, import_kwh, export_kwh) intervals."""
+    """Classify and price (utc_start, import_kwh, export_kwh) intervals.
+
+    `critical_peaks` are (start, end) event windows as aware datetimes. An
+    interval starting inside one, start inclusive and end exclusive, earns
+    the critical peak rate on its export as well as its normal feed-in.
+    """
     ordered = sorted({start: (imp, exp) for start, imp, exp in intervals}.items())
     diffs = Counter(b[0] - a[0] for a, b in zip(ordered, ordered[1:], strict=False))
     step = diffs.most_common(1)[0][0] if diffs else timedelta(minutes=30)
-    data = PricedData(step=step)
+    data = PricedData(
+        step=step,
+        critical_peaks=sorted(
+            (begin.astimezone(local_tz), finish.astimezone(local_tz))
+            for begin, finish in critical_peaks
+        ),
+    )
 
     super_used: dict[date, float] = defaultdict(float)
     zh_sums: dict[date, dict[int, float]] = defaultdict(lambda: defaultdict(float))
@@ -111,6 +147,9 @@ def price_intervals(
             super_kwh = min(exp, remaining)
             super_used[day] += exp
         fit_kwh = exp if in_fit else 0.0
+        critical_kwh = (
+            exp if any(begin <= start < finish for begin, finish in critical_peaks) else 0.0
+        )
         values = {
             "grid_import": imp,
             "grid_export": exp,
@@ -120,8 +159,10 @@ def price_intervals(
             "export_4pm_11pm": fit_kwh,
             "export_11pm_4pm": 0.0 if in_fit else exp,
             "export_super": super_kwh,
+            "export_critical_peak": critical_kwh,
             "import_cost": imp * rate,
             "export_credit": fit_kwh * FIT_RATE + super_kwh * SUPER_TOPUP,
+            "critical_peak_credit": critical_kwh * CRITICAL_PEAK_EXPORT_RATE,
         }
         data.intervals.append(PricedInterval(start, day, hour, values))
         if ZEROHERO_WINDOW[0] <= hour < ZEROHERO_WINDOW[1]:
@@ -136,13 +177,16 @@ def price_intervals(
     # earns the credit when the whole 6-9pm window draws under 0.09 kWh. One
     # busy hour does not cost the night: GloBird credited 18 Sep 2026 with
     # 0.045 kWh in its worst hour and missed 14 Sep with 0.041.
-    needed = max(int(round(HOUR / step)), 1)
     window = range(ZEROHERO_WINDOW[0], ZEROHERO_WINDOW[1])
     limit = round(ZEROHERO_MAX_KWH_PER_HOUR * len(window), 4)
+    day_steps = steps_by(
+        [start for start, _ in ordered], lambda moment: moment.astimezone(local_tz).date(), step
+    )
     for day, sums in zh_sums.items():
         hours = {h: round(v, 4) for h, v in sums.items()}
         exports = {h: round(v, 4) for h, v in zh_exports[day].items()}
         total = round(sum(sums.values()), 4)
+        needed = max(int(round(HOUR / day_steps.get(day, step))), 1)
         complete = all(zh_counts[day].get(h, 0) >= needed for h in window)
         earned = complete and total < limit
         worst = max(hours, key=lambda h: hours[h]) if hours else None
@@ -192,6 +236,7 @@ def hourly_increments(data: PricedData, local_tz: tzinfo) -> dict[datetime, dict
             + bucket["supply_charge"]
             - bucket["export_credit"]
             - bucket["zerohero_credit"]
+            - bucket["critical_peak_credit"]
         )
     return hours
 
@@ -247,6 +292,7 @@ def bill_report(data: PricedData, first: date, last: date) -> dict[str, Any]:
         "super": total("export_super"),
         "fit": total("export_4pm_11pm"),
         "unpaid": total("export_11pm_4pm"),
+        "critical": total("export_critical_peak"),
     }
     verdicts = {d: v for d, v in data.zerohero.items() if first <= d <= last}
     earned = sorted(d for d, v in verdicts.items() if v.earned)
@@ -262,6 +308,16 @@ def bill_report(data: PricedData, first: date, last: date) -> dict[str, Any]:
         ("Solar/Generation Feed in (11pm-4pm)", qty["unpaid"], "kWh", 0.0),
         ("ZeroHero", len(earned), "Days", -ZEROHERO_CREDIT),
     ]
+    if qty["critical"] > 0:
+        # GloBird adds this line only for a period with critical peak export.
+        lines.append((CRITICAL_PEAK_LINE, qty["critical"], "kWh", -CRITICAL_PEAK_EXPORT_RATE))
+    period_start = datetime.combine(first, time(), NEM_TIME)
+    period_end = datetime.combine(last + timedelta(days=1), time(), NEM_TIME)
+    events = [
+        {"start": begin.isoformat(), "end": finish.isoformat()}
+        for begin, finish in data.critical_peaks
+        if begin < period_end and finish > period_start
+    ]
     priced_lines = [
         {"description": d, "quantity": q, "unit": u, "rate": r, "total": cents(q * r)}
         for d, q, u, r in lines
@@ -274,11 +330,13 @@ def bill_report(data: PricedData, first: date, last: date) -> dict[str, Any]:
         - sum(cents(q * r / GST_DIVISOR) for q, r in charged)
     )
     counts = Counter(nem_date(i.utc) for i in part)
-    per_day = int(round(timedelta(days=1) / data.step))  # NEM time has no daylight saving
+    day_steps = steps_by([i.utc for i in part], nem_date, data.step)
     incomplete = [
         (first + timedelta(days=n)).isoformat()
         for n in range(days)
-        if counts.get(first + timedelta(days=n), 0) < per_day
+        # NEM time has no daylight saving, so a whole date is always 24 hours.
+        if counts.get(first + timedelta(days=n), 0)
+        < int(round(timedelta(days=1) / day_steps.get(first + timedelta(days=n), data.step)))
     ]
     missed = [
         {
@@ -319,5 +377,6 @@ def bill_report(data: PricedData, first: date, last: date) -> dict[str, Any]:
             "pending": [d.isoformat() for d, v in sorted(verdicts.items()) if not v.complete],
             "nights": nights,
         },
+        "critical_peak": {"export_kwh": qty["critical"], "events": events},
         "incomplete_days": incomplete,
     }
