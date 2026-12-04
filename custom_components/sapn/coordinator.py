@@ -17,6 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CATCH_UP_DELAY_SECONDS,
+    CATCH_UP_QUIET_HOURS,
     CATCH_UP_RETRIES,
     CONF_CYCLE_DAYS,
     CONF_CYCLE_START,
@@ -74,6 +75,20 @@ def replaces(new: dict[str, Any], old: dict[str, Any] | None) -> bool:
     if new_complete != old_complete:
         return new_complete
     return new["step"] <= old["step"]
+
+
+def catch_up_delay(now: datetime, local_tz: tzinfo) -> float:
+    """Seconds from `now` (aware) until the next catch-up retry.
+
+    An hour, unless that lands in the quiet hours: then the retry waits for
+    them to end, since overnight sign-ins only find the same day missing.
+    """
+    due = (now + timedelta(seconds=CATCH_UP_DELAY_SECONDS)).astimezone(local_tz)
+    start, end = CATCH_UP_QUIET_HOURS
+    if start <= due.hour < end:
+        due = due.replace(hour=end, minute=0, second=0, microsecond=0)
+    # Timestamps, not wall clocks, so a daylight saving change in between counts.
+    return due.timestamp() - now.timestamp()
 
 
 def parse_run_times(value: str) -> list[time]:
@@ -357,14 +372,18 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         return through is None or through < datetime.combine(today, time(), NEM_TIME)
 
     async def async_scheduled_fetch(self, retries: int = CATCH_UP_RETRIES) -> None:
-        """A timed run. While yesterday is still missing, try again every hour."""
+        """A timed run. While yesterday is still missing, try again every hour.
+
+        Retries that would fall in the quiet hours wait for them to end.
+        """
         self.async_cancel_catch_up()
         await self.async_fetch()
         if retries <= 0 or self._login_rejected or not self.missing_yesterday():
             return
+        delay = catch_up_delay(dt_util.utcnow(), dt_util.get_default_time_zone())
         _LOGGER.debug(
             "SAPN data ends at %s; trying again in %d s (%d retries left)",
-            self.status.data_through, CATCH_UP_DELAY_SECONDS, retries,
+            self.status.data_through, delay, retries,
         )
 
         @callback
@@ -376,7 +395,7 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
 
         # A run that finished while this one waited on the lock may have queued a retry.
         self.async_cancel_catch_up()
-        self._catch_up = async_call_later(self.hass, CATCH_UP_DELAY_SECONDS, _retry)
+        self._catch_up = async_call_later(self.hass, delay, _retry)
 
     @callback
     def async_cancel_catch_up(self) -> None:

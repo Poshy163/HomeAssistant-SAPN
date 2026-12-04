@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2
+
+- Catch-up retries skip the small hours. A retry that would fall between 1am and 8am waits until 8am. When SAPN was two days behind on 3 and 4 December 2026, the retries after the 22:15 run signed in every hour from 23:15 to 09:37 and never found a new day. Across November and December SAPN delivered days between about 10:00 and just after midnight, so the retries before 1am stay.
+
 ## 0.5.1
 
 - Removed the Energy Dashboard fallback added in 0.5.0, and the `filled_from_dashboard` attribute. Tested against the portal, the dashboard serves each day no earlier than the detailed report: both carry the same load timestamps, and on 25 Nov 2026 the fallback ran every hour from 10:15 to 14:49 without finding the day the detailed report delivered at 15:49. It only added a second sign-in on late mornings. The hourly catch-up retries remain how late days arrive.

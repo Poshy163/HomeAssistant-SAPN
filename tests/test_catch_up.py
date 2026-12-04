@@ -1,7 +1,8 @@
 """Timed runs retry hourly while SAPN has not published yesterday yet."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -9,6 +10,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
 from custom_components.sapn.const import CATCH_UP_RETRIES, CONF_NMI, CONF_RUN_TIMES, DOMAIN
+from custom_components.sapn.coordinator import catch_up_delay
 from custom_components.sapn.portal import SapnAuthError
 
 from .test_import import FETCH, NMI, slice_nem12
@@ -24,7 +26,9 @@ async def entry(hass, freezer):
     config_entry = MockConfigEntry(
         domain=DOMAIN, unique_id=NMI[:10], title=f"SAPN {NMI}",
         data={CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw", CONF_NMI: NMI},
-        options={CONF_RUN_TIMES: "03:00"},  # keep the timed runs out of these tests' way
+        # Tests start at 12:30 and stay within the next day's morning, so a
+        # noon run keeps the timed runs out of their way.
+        options={CONF_RUN_TIMES: "12:00"},
     )
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
@@ -94,6 +98,41 @@ async def test_a_timed_run_replaces_the_waiting_retry(hass, entry, freezer, behi
         assert fetch.call_count == 2
         await advance(hass, freezer, 600)  # 13:43
         assert fetch.call_count == 3
+
+
+async def test_retries_wait_out_the_night(hass, entry, freezer, behind):
+    coordinator = entry.runtime_data
+    with patch(FETCH, return_value=behind) as fetch:
+        await advance(hass, freezer, 121)  # 12:32: behind, retry due 13:32
+        freezer.move_to("2026-09-29T14:15:00+00:00")  # 23:45 in Adelaide
+        await coordinator.async_scheduled_fetch()  # a late run: retry due 00:45
+        await async_wait_recording_done(hass)
+        assert fetch.call_count == 2
+        await advance(hass, freezer, 3600)  # 00:45: retry; 01:45 is quiet, so 08:00
+        assert fetch.call_count == 3
+        await advance(hass, freezer, 7 * 3600)  # 07:45: nothing overnight
+        assert fetch.call_count == 3
+        await advance(hass, freezer, 16 * 60)  # 08:01
+        assert fetch.call_count == 4
+
+
+ADELAIDE = ZoneInfo("Australia/Adelaide")
+
+
+@pytest.mark.parametrize(
+    ("now", "seconds"),
+    [
+        ("2026-09-29T12:32:00+09:30", 3600),
+        ("2026-09-29T23:45:00+09:30", 3600),  # due 00:45, before the quiet hours
+        ("2026-09-30T00:45:00+09:30", 7 * 3600 + 15 * 60),  # due 01:45, waits for 08:00
+        ("2026-09-30T06:30:00+09:30", 90 * 60),  # due 07:30, waits for 08:00
+        ("2026-09-30T07:30:00+09:30", 3600),  # due 08:30, after them
+        # Daylight saving starts at 02:00 on 4 Oct: 00:30 ACST to 08:00 ACDT is 6.5 h.
+        ("2026-10-04T00:30:00+09:30", 6 * 3600 + 30 * 60),
+    ],
+)
+def test_catch_up_delay(now: str, seconds: int) -> None:
+    assert catch_up_delay(datetime.fromisoformat(now), ADELAIDE) == seconds
 
 
 async def test_unload_cancels_the_waiting_retry(hass, entry, freezer, behind):

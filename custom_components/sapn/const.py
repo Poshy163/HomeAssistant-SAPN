@@ -27,6 +27,10 @@ STARTUP_DELAY_SECONDS: Final = 120
 # runs). The next timed run replaces any retry still waiting.
 CATCH_UP_DELAY_SECONDS: Final = 3600
 CATCH_UP_RETRIES: Final = 12
+# Local hours, start inclusive, end exclusive, when no retry runs. In November and
+# December 2026 SAPN delivered days between about 10:00 and just after midnight,
+# never in the small hours, so a retry due in this window waits for its end.
+CATCH_UP_QUIET_HOURS: Final = (1, 8)
 DEFAULT_CYCLE_DAYS: Final = 28
 
 STORE_VERSION: Final = 1
