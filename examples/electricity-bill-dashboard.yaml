@@ -23,6 +23,13 @@ views:
           - type: tile
             entity: sensor.sapn_meter_20012345678_last_bill
             name: Last bill
+          - type: tile
+            entity: sensor.sapn_meter_20012345678_critical_peak_credit_this_cycle
+            name: Critical peak credit
+            visibility:
+              - condition: numeric_state
+                entity: sensor.sapn_meter_20012345678_critical_peak_credit_this_cycle
+                above: 0
           - type: markdown
             grid_options:
               columns: full
@@ -121,7 +128,7 @@ views:
               - entity: sapn:2001234567_export_11pm_4pm
                 name: 11pm-4pm ($0.00)
           - type: statistics-graph
-            title: ZeroHero credits
+            title: Credits
             grid_options:
               columns: full
             chart_type: bar
@@ -131,7 +138,9 @@ views:
               - change
             entities:
               - entity: sapn:2001234567_zerohero_credit
-                name: Credit
+                name: ZeroHero
+              - entity: sapn:2001234567_critical_peak_credit
+                name: Critical peak
 
       - type: grid
         cards:

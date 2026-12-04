@@ -35,7 +35,7 @@ data:
 
 ## What it creates
 
-Thirteen statistics per meter, named `sapn:<nmi>_<key>`. Find them in Developer tools → Statistics or chart them with a Statistics Graph card.
+Fifteen statistics per meter, named `sapn:<first ten digits of the NMI>_<key>`. Find them in Developer tools → Statistics or chart them with a Statistics Graph card.
 
 | Energy (kWh) | Money (AUD) |
 |---|---|
@@ -43,6 +43,7 @@ Thirteen statistics per meter, named `sapn:<nmi>_<key>`. Find them in Developer 
 | `import_peak`, `import_offpeak`, `import_shoulder` | `export_credit` |
 | `export_4pm_11pm`, `export_11pm_4pm` | `supply_charge` |
 | `export_super` (first 15 kWh a day in 6pm to 9pm) | `zerohero_credit` |
+| `export_critical_peak` (during recorded critical peak events) | `critical_peak_credit` |
 | | `bill_total` |
 
 The change in `bill_total` over a billing period is the invoice total. ZeroHero follows GloBird's rule, judged on the retailer's meter: under 0.03 kWh an hour averaged across 6pm to 9pm, so under 0.09 kWh for the whole window. One busy hour does not lose the night on its own. `sapn.bill_report` lists every night's import and export by hour and half hour, so you can check any credit GloBird gives or withholds.
@@ -104,7 +105,7 @@ GloBird bills whole NEM12 dates, midnight to midnight in NEM time: 23:30 to 23:3
 
 ## Dashboard
 
-`examples/electricity-bill-dashboard.yaml` is a ready-made dashboard: the bill so far laid out like a GloBird invoice, the last bill, live estimates for today, daily charts of cost, import by band, export by window and ZeroHero credits, and a check of SAPN's figures against your inverter's meter.
+`examples/electricity-bill-dashboard.yaml` is a ready-made dashboard: the bill so far laid out like a GloBird invoice, the last bill, live estimates for today, daily charts of cost, import by band, export by window and ZeroHero and critical peak credits, and a check of SAPN's figures against your inverter's meter.
 
 1. Replace `20012345678` with your NMI and `2001234567` with its first ten digits.
 2. Settings → Dashboards → Add dashboard → New dashboard from scratch, and open it.
