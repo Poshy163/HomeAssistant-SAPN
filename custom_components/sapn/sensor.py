@@ -20,9 +20,20 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import SapnConfigEntry
-from .const import CURRENCY, DOMAIN, ZEROHERO_MAX_KWH_PER_HOUR, ZEROHERO_WINDOW
+from .const import CURRENCY, DOMAIN, FOUR4FREE, ZEROHERO_MAX_KWH_PER_HOUR, ZEROHERO_WINDOW
 from .coordinator import SapnCoordinator, SapnStatus
-from .tariff import CRITICAL_PEAK_LINE, cents
+from .tariff import (
+    CRITICAL_PEAK_LINE,
+    FIT_BALANCE_LINE,
+    FIT_FIRST_LINE,
+    OFFPEAK_BALANCE_LINE,
+    OFFPEAK_FIRST_LINE,
+    cents,
+)
+
+# Each band or window on both plans, so a cycle that changes plan adds up.
+OFFPEAK_LINES = ("Offpeak Usage", OFFPEAK_FIRST_LINE, OFFPEAK_BALANCE_LINE)
+PAID_EXPORT_LINES = ("Solar/Generation Feed in (4pm-11pm)", FIT_FIRST_LINE, FIT_BALANCE_LINE)
 
 
 def _bill_attributes(report: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -124,8 +135,13 @@ def _latest_night(status: SapnStatus) -> dict[str, Any] | None:
     return next(iter(status.latest_day["zerohero"]["nights"]), None)
 
 
+def _no_zerohero(status: SapnStatus) -> bool:
+    """No latest day yet, or one on FOUR4FREE, which has no ZeroHero credit."""
+    return status.latest_day is None or status.latest_day["lines"][0]["plan"] == FOUR4FREE
+
+
 def _zerohero_result(status: SapnStatus) -> str | None:
-    if status.latest_day is None:
+    if _no_zerohero(status):
         return None
     night = _latest_night(status)
     if night is None or not night["complete"]:
@@ -135,8 +151,8 @@ def _zerohero_result(status: SapnStatus) -> str | None:
 
 def _zerohero_attributes(status: SapnStatus) -> dict[str, Any] | None:
     attributes = _day_attributes(status)
-    if attributes is None:
-        return None
+    if attributes is None or _no_zerohero(status):
+        return attributes
     return {
         **attributes,
         "threshold_kwh": round(
@@ -177,16 +193,16 @@ SENSORS = (
             device_class=SensorDeviceClass.ENERGY,
             native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             suggested_display_precision=2,
-            value_fn=partial(_cycle_line_value, descriptions=(description,), field="quantity"),
+            value_fn=partial(_cycle_line_value, descriptions=descriptions, field="quantity"),
             attributes_fn=_cycle_period_attributes,
         )
-        for key, description in (
-            ("peak_import_this_cycle", "Peak Usage"),
-            ("offpeak_import_this_cycle", "Offpeak Usage"),
-            ("shoulder_import_this_cycle", "Shoulder Usage"),
-            ("paid_export_this_cycle", "Solar/Generation Feed in (4pm-11pm)"),
-            ("unpaid_export_this_cycle", "Solar/Generation Feed in (11pm-4pm)"),
-            ("super_export_this_cycle", "Super Export top up"),
+        for key, descriptions in (
+            ("peak_import_this_cycle", ("Peak Usage",)),
+            ("offpeak_import_this_cycle", OFFPEAK_LINES),
+            ("shoulder_import_this_cycle", ("Shoulder Usage",)),
+            ("paid_export_this_cycle", PAID_EXPORT_LINES),
+            ("unpaid_export_this_cycle", ("Solar/Generation Feed in (11pm-4pm)",)),
+            ("super_export_this_cycle", ("Super Export top up",)),
         )
     ),
     *(
@@ -202,12 +218,12 @@ SENSORS = (
             attributes_fn=_cycle_period_attributes,
         )
         for key, descriptions, multiplier in (
-            ("import_cost_this_cycle", ("Peak Usage", "Shoulder Usage"), 1),
             (
-                "export_credit_this_cycle",
-                ("Solar/Generation Feed in (4pm-11pm)", "Super Export top up"),
-                -1,
+                "import_cost_this_cycle",
+                ("Peak Usage", "Shoulder Usage", OFFPEAK_BALANCE_LINE),
+                1,
             ),
+            ("export_credit_this_cycle", (*PAID_EXPORT_LINES, "Super Export top up"), -1),
             ("supply_charge_this_cycle", ("Daily Charge",), 1),
             ("zerohero_credit_this_cycle", ("ZeroHero",), -1),
         )
@@ -294,7 +310,11 @@ SENSORS = (
         suggested_display_precision=2,
         value_fn=lambda status: status.projected_total,
         attributes_fn=lambda status: (
-            {"based_on_days": status.cycle["days"], "cycle_end": status.cycle["cycle_end"]}
+            {
+                "based_on_days": status.cycle["days"],
+                "cycle_end": status.cycle["cycle_end"],
+                "plan_change": status.cycle["plan_change"],
+            }
             if status.cycle
             else None
         ),

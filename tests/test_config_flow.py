@@ -79,3 +79,19 @@ async def test_options_validate_run_times(hass):
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == {"days_back": 7, "run_times": "10:15,22:15", "cycle_start": "2026-08-03", "cycle_days": 28}
+
+
+async def test_options_save_and_clear_the_plan_change(hass):
+    options = {"days_back": 7, "run_times": "10:15,22:15", "cycle_start": "2026-08-03", "cycle_days": 28}
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="2001234567", options=options,
+        data={CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw", CONF_NMI: "20012345678"},
+    )
+    entry.add_to_hass(hass)
+    for submitted in ({**options, "four4free_start": "2027-01-11"}, options):
+        shown = await hass.config_entries.options.async_init(entry.entry_id)
+        suggested = next(key for key in shown["data_schema"].schema if key == "four4free_start")
+        assert suggested.description == {"suggested_value": entry.options.get("four4free_start")}
+        result = await hass.config_entries.options.async_configure(shown["flow_id"], submitted)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.options == submitted

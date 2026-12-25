@@ -42,13 +42,15 @@
           "days_back": "Days re-imported on each run",
           "run_times": "Run times",
           "cycle_start": "Billing cycle start",
-          "cycle_days": "Billing cycle length (days)"
+          "cycle_days": "Billing cycle length (days)",
+          "four4free_start": "First day on FOUR4FREE"
         },
         "data_description": {
           "days_back": "Each scheduled run re-imports this many days, so SAPN's corrections replace estimated reads.",
           "run_times": "Local times to fetch, comma separated, for example 10:15,22:15.",
           "cycle_start": "Any past or future first day of a bill, for example the start date printed on your last invoice.",
-          "cycle_days": "GloBird bills every 28 days."
+          "cycle_days": "GloBird bills every 28 days.",
+          "four4free_start": "The effective date in GloBird's FOUR4FREE plan documents. Earlier days are priced on ZEROHERO. Leave empty if you are staying on ZEROHERO."
         }
       }
     },

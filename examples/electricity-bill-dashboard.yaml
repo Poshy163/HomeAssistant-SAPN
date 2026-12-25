@@ -122,11 +122,11 @@ views:
               - change
             entities:
               - entity: sapn:2001234567_export_super
-                name: 6-9pm super top-up
+                name: 6-9pm super top-up (ZEROHERO)
               - entity: sapn:2001234567_export_4pm_11pm
-                name: 4-11pm ($0.02)
+                name: 4-11pm (paid)
               - entity: sapn:2001234567_export_11pm_4pm
-                name: 11pm-4pm ($0.00)
+                name: 11pm-4pm (unpaid)
           - type: statistics-graph
             title: Credits
             grid_options:

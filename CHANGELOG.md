@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- FOUR4FREE plan. Set **First day on FOUR4FREE** under **Configure** and every NEM12 date from then on is priced on it: import is free from 11am to 3pm for the first 30 kWh a day and $0.22/kWh after that, peak is $0.638, shoulder $0.363 and supply $1.98 a day. Export from 4pm to 11pm earns $0.08/kWh for the first 30 kWh a day and $0.05 after that. Earlier dates stay on ZEROHERO, and nothing changes while the date is empty.
+- A billing period that spans the change lists both plans' lines. Each line in `bill_report` and in the bill sensors' attributes now names its `plan`, and the projected bill costs the days to come on the plan they fall under, with the date in its `plan_change` attribute.
+- FOUR4FREE has no ZeroHero credit or super export top-up. Those statistics stop rising, and the two ZeroHero latest-day sensors read unknown for days on it.
+
 ## 0.5.2
 
 - Catch-up retries skip the small hours. A retry that would fall between 1am and 8am waits until 8am. When SAPN was two days behind on 3 and 4 December 2026, the retries after the 22:15 run signed in every hour from 23:15 to 09:37 and never found a new day. Across November and December SAPN delivered days between about 10:00 and just after midnight, so the retries before 1am stay.

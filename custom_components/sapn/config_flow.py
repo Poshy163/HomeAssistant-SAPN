@@ -32,6 +32,7 @@ from .const import (
     CONF_CYCLE_DAYS,
     CONF_CYCLE_START,
     CONF_DAYS_BACK,
+    CONF_FOUR4FREE_START,
     CONF_NMI,
     CONF_RUN_TIMES,
     DEFAULT_CYCLE_DAYS,
@@ -149,7 +150,7 @@ class SapnConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class SapnOptionsFlow(OptionsFlow):
-    """Re-import window, schedule and billing cycle."""
+    """Re-import window, schedule, billing cycle and plan change."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
@@ -182,6 +183,10 @@ class SapnOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(min=7, max=93, step=1, mode=NumberSelectorMode.BOX)
                 ),
+                vol.Optional(
+                    CONF_FOUR4FREE_START,
+                    description={"suggested_value": options.get(CONF_FOUR4FREE_START)},
+                ): DateSelector(),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

@@ -24,7 +24,7 @@ NMI = "20012345678"
 FETCH = "custom_components.sapn.coordinator.fetch_nem12"
 
 
-def engine(text: str):
+def engine(text: str, four4free_start: date | None = None):
     intervals = []
     for day, entry in nem12_days(parse_nem12(text), NMI, "E1", "B1").items():
         for index, (imp, exp) in enumerate(zip(entry["imp"], entry["exp"], strict=True)):
@@ -32,7 +32,7 @@ def engine(text: str):
                 continue
             naive = datetime.combine(day, datetime.min.time()) + timedelta(minutes=index * entry["step"])
             intervals.append((naive.replace(tzinfo=NEM_TIME).astimezone(UTC), imp or 0.0, exp or 0.0))
-    return price_intervals(intervals, ADL)
+    return price_intervals(intervals, ADL, (), four4free_start)
 
 
 def slice_nem12(text: str, first: str | None = None, last: str | None = None) -> str:
