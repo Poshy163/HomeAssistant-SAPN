@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 
@@ -19,32 +20,38 @@ from .const import (
     CATCH_UP_DELAY_SECONDS,
     CATCH_UP_QUIET_HOURS,
     CATCH_UP_RETRIES,
-    CONF_CYCLE_DAYS,
+    CONF_CONTROLLED_LOAD,
+    CONF_CYCLE_LENGTH,
     CONF_CYCLE_START,
+    CONF_CYCLE_UNIT,
     CONF_DAYS_BACK,
-    CONF_FOUR4FREE_START,
     CONF_NMI,
-    DEFAULT_CYCLE_DAYS,
+    DEFAULT_CONTROLLED_LOAD,
+    DEFAULT_CYCLE_LENGTH,
+    DEFAULT_CYCLE_UNIT,
     DEFAULT_DAYS_BACK,
     DOMAIN,
-    EXPORT_SUFFIX,
-    IMPORT_SUFFIX,
     NEM_TIME,
     STORE_RETENTION_DAYS,
     STORE_VERSION,
+    SUBENTRY_PLAN,
 )
 from .importer import async_import, async_last_day
 from .nem12 import Nem12Error, nem12_days, parse_nem12
+from .plans import Plan, parse_plans
 from .portal import SapnAuthError, SapnError, fetch_nem12
 from .tariff import (
+    ONE_DAY,
     PricedData,
+    Reading,
     bill_report,
     ceil_hour,
     cycle_bounds,
     floor_hour,
     hourly_increments,
     local_midnight,
-    price_intervals,
+    plan_periods,
+    price_readings,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +68,18 @@ def day_complete(entry: dict[str, Any]) -> bool:
         and len(entry["exp"]) == count
         and all(imp is not None or exp is not None for imp, exp in zip(entry["imp"], entry["exp"], strict=True))
     )
+
+
+def register_complete(entry: dict[str, Any], register: str) -> bool:
+    """One register ("imp", "exp" or "cl") has a value for every interval of the day."""
+    values = entry.get(register) or []
+    return len(values) == 1440 // entry["step"] and None not in values
+
+
+def plan_settings_on(plans: Sequence[dict[str, Any]], day_iso: str) -> dict[str, Any] | None:
+    """The settings of the plan in force on a day. ISO dates sort as text."""
+    started = [plan for plan in plans if (plan.get("start_date") or "") <= day_iso]
+    return max(started, key=lambda plan: plan.get("start_date") or "", default=None)
 
 
 def replaces(new: dict[str, Any], old: dict[str, Any] | None) -> bool:
@@ -132,6 +151,15 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
             update_interval=None,
         )
         self.nmi: str = entry.data[CONF_NMI]
+        self._plan_settings = [
+            dict(subentry.data)
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_PLAN
+        ]
+        self.plans: tuple[Plan, ...] = parse_plans(self._plan_settings)  # oldest first
+        # The plan settings the imported statistics were priced with. None before plans
+        # were settings: the ones that upgrade made give the same prices.
+        self._priced_with: list[dict[str, Any]] | None = None
         self.status = SapnStatus()
         self._store: Store[dict[str, Any]] = Store(
             hass, STORE_VERSION, f"{DOMAIN}.{self.nmi[:10].lower()}"
@@ -151,16 +179,6 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         value = self.config_entry.options.get(CONF_CYCLE_START)
         return date.fromisoformat(value) if value else None
 
-    @property
-    def cycle_days(self) -> int:
-        return int(self.config_entry.options.get(CONF_CYCLE_DAYS, DEFAULT_CYCLE_DAYS))
-
-    @property
-    def four4free_start(self) -> date | None:
-        """First day on GloBird's FOUR4FREE plan, or None to stay on ZEROHERO."""
-        value = self.config_entry.options.get(CONF_FOUR4FREE_START)
-        return date.fromisoformat(value) if value else None
-
     async def _async_update_data(self) -> SapnStatus:
         return self.status
 
@@ -174,6 +192,7 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
             if (start := dt_util.parse_datetime(event["start"]))
             and (end := dt_util.parse_datetime(event["end"]))
         )
+        self._priced_with = stored.get("plans")
         if last := stored.get("last_success"):
             self.status.last_success = dt_util.parse_datetime(last)
         self.status.data_through = self._data_through()
@@ -205,6 +224,7 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
                     {"start": start.isoformat(), "end": end.isoformat()}
                     for start, end in self._critical_peaks
                 ],
+                "plans": self._priced_with,
             }
         )
 
@@ -214,7 +234,11 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         A cached day is replaced only when the new read is at least as good
         (see `replaces`), so a partial re-download never undoes a full day.
         """
-        days = nem12_days(parse_nem12(text), self.nmi, IMPORT_SUFFIX, EXPORT_SUFFIX)
+        days = nem12_days(
+            parse_nem12(text),
+            self.nmi,
+            self.config_entry.options.get(CONF_CONTROLLED_LOAD, DEFAULT_CONTROLLED_LOAD),
+        )
         if not days:
             raise Nem12Error("The NEM12 data held no intervals for this NMI")
         for day, entry in days.items():
@@ -222,30 +246,25 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
                 self._days[day.isoformat()] = entry
         return min(days), max(days)
 
-    def _intervals(
-        self, first: date | None, last: date | None
-    ) -> list[tuple[datetime, float, float]]:
-        """Cached intervals whose NEM12 date falls in [first, last], as UTC starts."""
-        out: list[tuple[datetime, float, float]] = []
+    def _readings(self, first: date | None, last: date | None) -> list[Reading]:
+        """Cached readings whose NEM12 date falls in [first, last]."""
+        out: list[Reading] = []
         for day_iso in sorted(self._days):
             day = date.fromisoformat(day_iso)
             if (first and day < first) or (last and day > last):
                 continue
             entry = self._days[day_iso]
             step = timedelta(minutes=entry["step"])
-            midnight = datetime.combine(day, time())
-            for index, (imp, exp) in enumerate(zip(entry["imp"], entry["exp"], strict=True)):
-                if imp is None and exp is None:
-                    continue
-                start = (midnight + index * step).replace(tzinfo=NEM_TIME).astimezone(UTC)
-                out.append((start, imp or 0.0, exp or 0.0))
+            midnight = datetime.combine(day, time(), NEM_TIME).astimezone(UTC)
+            controlled = entry.get("cl") or [None] * len(entry["imp"])
+            for index, values in enumerate(zip(entry["imp"], entry["exp"], controlled, strict=True)):
+                if any(value is not None for value in values):
+                    out.append(Reading(midnight + index * step, *(value or 0.0 for value in values)))
         return out
 
-    def _price(
-        self, intervals: list[tuple[datetime, float, float]], local_tz: tzinfo
-    ) -> PricedData:
-        """Price intervals with the stored events and each date's own plan."""
-        return price_intervals(intervals, local_tz, self._critical_peaks, self.four4free_start)
+    def _price(self, readings: list[Reading], local_tz: tzinfo) -> PricedData:
+        """Price readings with the stored events and each date's own plan."""
+        return price_readings(readings, local_tz, self.plans, self._critical_peaks)
 
     # ---------------------------------------------------------------- cycles
     def _compute_cycles(
@@ -256,44 +275,41 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         Only NEM12 dates with every interval count, so SAPN's one-day lag never
         shows up as a half-billed day.
         """
-        anchor, length = self.cycle_anchor, self.cycle_days
-        if anchor is None or not self._days:
+        if (anchor := self.cycle_anchor) is None or not self._days:
             return None, None, None
-        start, end = cycle_bounds(anchor, length, today)
-        previous_start = start - timedelta(days=length)
-        intervals = self._intervals(previous_start - timedelta(days=2), None)
-        if not intervals:
-            return None, None, None
-        priced = self._price(intervals, local_tz)
+        options = self.config_entry.options
+        length = int(options.get(CONF_CYCLE_LENGTH, DEFAULT_CYCLE_LENGTH))
+        unit = options.get(CONF_CYCLE_UNIT, DEFAULT_CYCLE_UNIT)
+        start, end = cycle_bounds(anchor, length, unit, today)
+        previous_start, previous_end = cycle_bounds(anchor, length, unit, start - ONE_DAY)
+        readings = self._readings(previous_start - timedelta(days=2), None)
         # Each cached date knows its own interval length (5-minute downloads,
         # or half hours from a file imported by hand), so judge completeness per date.
-        complete = {
-            date.fromisoformat(day_iso) for day_iso, entry in self._days.items() if day_complete(entry)
-        }
-        last_complete = next(
+        last_complete = max(
             (
                 day
-                for day in (today - timedelta(days=n) for n in range(2 * length + 1))
-                if day in complete
+                for day_iso, entry in self._days.items()
+                if previous_start <= (day := date.fromisoformat(day_iso)) <= today
+                and day_complete(entry)
             ),
-            None,
+            default=None,
         )
-        if last_complete is None:
+        if not readings or last_complete is None:
             return None, None, None
-        change = self.four4free_start
-        if change is not None and not start < change <= end:
-            change = None  # the whole cycle is on one plan
-        current = bill_report(priced, start, min(last_complete, end))
+        priced = self._price(readings, local_tz)
+        changes = [plan.start for plan in self.plans if plan.start and start < plan.start <= end]
+        # A cycle whose first days are not published yet has nothing billed.
+        current = bill_report(priced, start, max(min(last_complete, end), start - ONE_DAY))
         current.update(
             cycle_start=start.isoformat(),
             cycle_end=end.isoformat(),
-            days_in_cycle=length,
+            days_in_cycle=(end - start).days + 1,
             data_to=last_complete.isoformat() if last_complete >= start else None,
-            plan_change=change.isoformat() if change else None,
+            plan_change=changes[0].isoformat() if changes else None,
         )
-        projected = self._project(current, start, end, change, intervals, local_tz)
-        previous = bill_report(priced, previous_start, start - timedelta(days=1))
-        previous["complete"] = not previous["incomplete_days"]
+        projected = self._project(current, start, end, readings, local_tz)
+        previous = bill_report(priced, previous_start, previous_end)
+        previous["complete"] = not previous["incomplete_days"] and not previous["unpriced_days"]
         return current, previous, projected
 
     def _project(
@@ -301,57 +317,59 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
         current: dict[str, Any],
         start: date,
         end: date,
-        change: date | None,
-        intervals: list[tuple[datetime, float, float]],
+        readings: list[Reading],
         local_tz: tzinfo,
     ) -> float | None:
         """The whole cycle's bill if the days to come cost what the days so far did.
 
-        When the plan changes inside the cycle, on `change`, the days to come on
-        each plan cost what the days so far would average on that plan.
+        When the plan changes inside the cycle, the days to come on each plan cost
+        what the days so far would average on that plan.
         """
         days = current["days"]
-        if days <= 0:
+        if days <= 0 or current["total"] is None:
             return None
-        if change is None:
-            return round(current["total"] / days * ((end - start).days + 1), 2)
+        periods = plan_periods(self.plans, start, end)
+        if len(periods) == 1:
+            return round(current["total"] / days * current["days_in_cycle"], 2)
         ahead = start + timedelta(days=days)  # the first day not billed yet
         projected = current["total"]
-        for plan_start, left in (
-            (None, (change - ahead).days),
-            (start, (end - max(ahead, change)).days + 1),
-        ):
-            if left > 0:
-                priced = price_intervals(intervals, local_tz, self._critical_peaks, plan_start)
-                so_far = bill_report(priced, start, ahead - timedelta(days=1))
+        for plan, begin, finish in periods:
+            left = (finish - max(ahead, begin)).days + 1
+            if plan is not None and left > 0:
+                always = (replace(plan, start=None),)
+                priced = price_readings(readings, local_tz, always, self._critical_peaks)
+                so_far = bill_report(priced, start, ahead - ONE_DAY)
                 projected += so_far["total"] / days * left
         return round(projected, 2)
 
+    def _registers(self, day: date) -> set[str]:
+        """The registers a day should have: the ones the meter used that week.
+
+        Homes without solar have no export register, and most have no controlled load.
+        """
+        week = [self._days.get((day - timedelta(days=n)).isoformat(), {}) for n in range(8)]
+        return {"imp"} | {
+            register
+            for register in ("exp", "cl")
+            if any(value is not None for entry in week for value in entry.get(register) or ())
+        }
+
     def _compute_latest_day(self, now: datetime, local_tz: tzinfo) -> dict[str, Any] | None:
-        """Summarise the newest finished NEM12 day with both channels complete."""
+        """Summarise the newest finished NEM12 day with every register complete."""
         for day_iso in sorted(self._days, reverse=True):
             day = date.fromisoformat(day_iso)
-            end = datetime.combine(day + timedelta(days=1), time(), NEM_TIME)
-            if end > now:
-                continue
-            entry = self._days[day_iso]
-            expected = 1440 // entry["step"]
-            if any(
-                len(entry[channel]) != expected or any(value is None for value in entry[channel])
-                for channel in ("imp", "exp")
+            end = datetime.combine(day + ONE_DAY, time(), NEM_TIME)
+            if end > now or not all(
+                register_complete(self._days[day_iso], register) for register in self._registers(day)
             ):
                 continue
-            intervals = []
+            readings = []
             for offset in (-1, 0, 1):
                 neighbour = day + timedelta(days=offset)
                 cached = self._days.get(neighbour.isoformat())
-                if cached is None:
-                    continue
-                count = 1440 // cached["step"]
-                if any(len(cached[channel]) != count for channel in ("imp", "exp")):
-                    continue
-                intervals.extend(self._intervals(neighbour, neighbour))
-            report = bill_report(self._price(intervals, local_tz), day, day)
+                if cached and len(cached["imp"]) == len(cached["exp"]) == 1440 // cached["step"]:
+                    readings.extend(self._readings(neighbour, neighbour))
+            report = bill_report(self._price(readings, local_tz), day, day)
             report["period_start"] = (
                 datetime.combine(day, time(), NEM_TIME).astimezone(local_tz).isoformat()
             )
@@ -473,14 +491,19 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
             return self.status
 
     async def _async_import_from(self, start: date, local_tz: tzinfo) -> None:
-        intervals = self._intervals(start - timedelta(days=2), None)
-        if not intervals:
+        readings = self._readings(start - timedelta(days=2), None)
+        if not readings:
             raise SapnError(f"No cached SAPN data from {start}")
-        priced = self._price(intervals, local_tz)
-        increments = hourly_increments(priced, local_tz)
+        increments = await self.hass.async_add_executor_job(
+            lambda: hourly_increments(self._price(readings, local_tz), local_tz)
+        )
         first_row = floor_hour(local_midnight(start, local_tz))
-        first_full = ceil_hour(intervals[0][0])
-        result = await async_import(self.hass, self.nmi, increments, max(first_row, first_full))
+        first_full = ceil_hour(readings[0].start)
+        # A statistic only the plans before an edit had stays flat over the days redone.
+        plans = (*parse_plans(self._priced_with or ()), *self.plans)
+        result = await async_import(
+            self.hass, self.nmi, plans, increments, max(first_row, first_full)
+        )
         if result is None:
             raise SapnError(f"No complete hours to import from {start}")
         self.status.import_first, self.status.import_last, self.status.hours_imported = result
@@ -489,11 +512,32 @@ class SapnCoordinator(DataUpdateCoordinator[SapnStatus]):
             result[2], self.nmi, result[0].isoformat(), result[1].isoformat(),
         )
 
+    async def async_apply_plan_changes(self) -> None:
+        """Rebuild the statistics from the first stored day that changed price.
+
+        Plans can be added, edited or removed at any time, for days already
+        imported too. Nothing is downloaded.
+        """
+        old, new = self._priced_with, self._plan_settings
+        changed = [
+            day
+            for day in self._days
+            if old is not None and plan_settings_on(old, day) != plan_settings_on(new, day)
+        ]
+        if changed:
+            await self.async_fetch(start=date.fromisoformat(min(changed)), download=False)
+            if self.status.error:
+                return  # try again at the next start
+        if old != new:
+            self._priced_with = new
+            async with self._lock:
+                await self._async_save()
+
     async def async_bill_report(self, first: date, last: date) -> dict[str, Any]:
         """Rebuild a billing period from the cache."""
         local_tz = dt_util.get_default_time_zone()
-        intervals = self._intervals(first - timedelta(days=1), last + timedelta(days=1))
-        report = bill_report(self._price(intervals, local_tz), first, last)
+        readings = self._readings(first - ONE_DAY, last + ONE_DAY)
+        report = bill_report(self._price(readings, local_tz), first, last)
         report["nmi"] = self.nmi
         return report
 

@@ -2,17 +2,18 @@
 
 from datetime import UTC, datetime
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.sapn.const import DOMAIN
+from custom_components.sapn.plans import parse_plans
 from custom_components.sapn.portal import SapnError
-from custom_components.sapn.sensor import SENSORS
+from custom_components.sapn.sensor import sensors_for
 
-from .test_cycles import PREFIX, _setup
-from .test_import import FETCH, slice_nem12
+from .common import ADL, FETCH, FOUR_WEEKS, PREFIX, globird
+from .test_cycles import _setup
+from .test_import import slice_nem12
 
 
 async def _fetch(hass, text):
@@ -30,7 +31,7 @@ def _state(hass, suffix):
 
 
 async def test_cycle_components_add_up_to_invoice(hass, freezer, nem12_text):
-    await _setup(hass, freezer, {"cycle_start": "2026-08-31", "cycle_days": 28})
+    await _setup(hass, freezer, {"cycle_start": "2026-08-31", **FOUR_WEEKS})
     await _fetch(hass, slice_nem12(nem12_text, last="20260928"))
 
     def value(suffix):
@@ -45,7 +46,7 @@ async def test_cycle_components_add_up_to_invoice(hass, freezer, nem12_text):
     bill = _state(hass, "bill_this_cycle")
     for suffix, description in (
         ("peak_import_this_cycle", "Peak Usage"),
-        ("free_offpeak_import_this_cycle", "Offpeak Usage"),
+        ("offpeak_import_this_cycle", "Offpeak Usage"),
         ("shoulder_import_this_cycle", "Shoulder Usage"),
         ("paid_export_this_cycle", "Solar/Generation Feed in (4pm-11pm)"),
         ("unpaid_export_this_cycle", "Solar/Generation Feed in (11pm-4pm)"),
@@ -70,20 +71,21 @@ async def test_latest_day_updates_and_restores_without_cycle(hass, freezer, nem1
         DOMAIN, "bill_report", {"start_date": "2026-09-28", "end_date": "2026-09-28"},
         blocking=True, return_response=True,
     )
+    (night,) = report["daily_credits"]["zerohero"]["days"]
     for suffix, expected in (
         ("grid_import_latest_day", report["metered"]["import_kwh"]),
         ("grid_export_latest_day", report["metered"]["export_kwh"]),
         ("cost_latest_day", report["total"]),
-        ("zerohero_grid_draw_latest_day", report["zerohero"]["nights"][0]["import_kwh"]),
+        ("zerohero_grid_draw_latest_day", night["import_kwh"]),
     ):
         state = _state(hass, suffix)
         assert float(state.state) == expected
         assert state.attributes["date"] == "2026-09-28"
         assert "state_class" not in state.attributes
     result = _state(hass, "zerohero_latest_day")
-    assert result.state == ("earned" if report["zerohero"]["nights"][0]["earned"] else "missed")
+    assert result.state == ("earned" if night["earned"] else "missed")
     assert result.attributes["threshold_kwh"] == 0.09
-    assert result.attributes["import_by_hour"] == report["zerohero"]["nights"][0]["import_by_hour"]
+    assert result.attributes["import_by_hour"] == night["import_by_hour"]
     assert _state(hass, "bill_this_cycle").state == "unknown"
 
     freezer.move_to("2026-09-30T00:30:00+00:00")
@@ -101,15 +103,14 @@ async def test_latest_day_rejects_future_or_missing_channel_intervals(hass, free
     await _fetch(hass, nem12_text)
     coordinator = entry.runtime_data
     now = datetime(2026, 9, 29, 0, 30, tzinfo=UTC)
-    local_tz = ZoneInfo("Australia/Adelaide")
     # The fixture contains a full future day, which must not become the latest day.
-    assert coordinator._compute_latest_day(now, local_tz)["start_date"] == "2026-09-28"
+    assert coordinator._compute_latest_day(now, ADL)["start_date"] == "2026-09-28"
     coordinator._days["2026-09-28"]["exp"][0] = None
-    assert coordinator._compute_latest_day(now, local_tz)["start_date"] == "2026-09-27"
+    assert coordinator._compute_latest_day(now, ADL)["start_date"] == "2026-09-27"
     coordinator._days["2026-09-27"]["imp"].pop()
-    assert coordinator._compute_latest_day(now, local_tz)["start_date"] == "2026-09-26"
+    assert coordinator._compute_latest_day(now, ADL)["start_date"] == "2026-09-26"
     coordinator._days.clear()
-    assert coordinator._compute_latest_day(now, local_tz) is None
+    assert coordinator._compute_latest_day(now, ADL) is None
 
 
 async def test_latest_day_period_and_zerohero_follow_adelaide_dst(hass, freezer):
@@ -140,14 +141,14 @@ async def test_latest_day_period_and_zerohero_follow_adelaide_dst(hass, freezer)
 
 async def test_new_sensors_unknown_until_a_complete_day_arrives(hass, freezer):
     entry = await _setup(hass, freezer, {})
-    for description in SENSORS:
-        assert description.value_fn(entry.runtime_data.status) is None, description.key
+    descriptions = {item.key: item for item in sensors_for(parse_plans(globird()))}
+    for key, description in descriptions.items():
+        assert description.value_fn(entry.runtime_data.status) is None, key
     # A report without complete evening evidence must never call the result earned.
     coordinator = entry.runtime_data
     coordinator._days = {"2026-09-28": {"step": 30, "imp": [0.0] * 48, "exp": [0.0] * 48}}
     await coordinator._async_update_cycles()
     report = coordinator.status.latest_day
     assert report is not None
-    report["zerohero"]["nights"] = []
-    description = next(item for item in SENSORS if item.key == "zerohero_latest_day")
-    assert description.value_fn(coordinator.status) == "pending"
+    report["daily_credits"]["zerohero"]["days"] = []
+    assert descriptions["zerohero_latest_day"].value_fn(coordinator.status) == "pending"

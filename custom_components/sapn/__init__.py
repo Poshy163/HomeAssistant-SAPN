@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSubentry
 from homeassistant.const import Platform
 from homeassistant.core import (
     HomeAssistant,
@@ -23,10 +24,21 @@ from homeassistant.helpers.event import async_call_later, async_track_time_chang
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_RUN_TIMES, DEFAULT_RUN_TIMES, DOMAIN, STARTUP_DELAY_SECONDS
+from .const import (
+    CONF_CYCLE_LENGTH,
+    CONF_CYCLE_UNIT,
+    CONF_RUN_TIMES,
+    CYCLE_DAYS,
+    DEFAULT_RUN_TIMES,
+    DOMAIN,
+    STARTUP_DELAY_SECONDS,
+    SUBENTRY_PLAN,
+)
 from .coordinator import SapnCoordinator, parse_run_times
 from .nem12 import Nem12Error
+from .plans import plan_title
 from .portal import SapnError
+from .presets import PRESETS
 
 PLATFORMS = [Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -124,6 +136,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def add_critical_peak(call: ServiceCall) -> None:
         coordinator = _coordinator(hass, call)
+        if not any(plan.event_rate for plan in coordinator.plans):
+            raise ServiceValidationError(
+                "None of this meter's plans has a critical peak export price. Add one to the plan first."
+            )
         start = dt_util.as_utc(call.data["start"])
         end = dt_util.as_utc(call.data["end"])
         if end <= start:
@@ -162,6 +178,33 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: SapnConfigEntry) -> bool:
+    """Bring a meter set up by an earlier version up to date."""
+    if entry.version > 2:
+        return False  # set up by a later version
+    if entry.version == 1:
+        # Up to 0.6.0 every meter was on GloBird's ZEROHERO, with FOUR4FREE from
+        # an optional date, and cycles were a number of days.
+        options = dict(entry.options)
+        plans = [dict(PRESETS["globird_zerohero"])]
+        if start := options.pop("four4free_start", None):
+            plans.append({**PRESETS["globird_four4free"], "start_date": start})
+        options[CONF_CYCLE_LENGTH] = options.pop("cycle_days", 28)
+        options[CONF_CYCLE_UNIT] = CYCLE_DAYS
+        for plan in plans:
+            hass.config_entries.async_add_subentry(
+                entry,
+                ConfigSubentry(
+                    data=MappingProxyType(plan),
+                    subentry_type=SUBENTRY_PLAN,
+                    title=plan_title(plan),
+                    unique_id=None,
+                ),
+            )
+        hass.config_entries.async_update_entry(entry, options=options, version=2)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: SapnConfigEntry) -> bool:
     """Set up one SAPN meter."""
     coordinator = SapnCoordinator(hass, entry)
@@ -184,6 +227,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: SapnConfigEntry) -> bool
         )
     entry.async_on_unload(async_call_later(hass, STARTUP_DELAY_SECONDS, _scheduled_run))
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    entry.async_create_background_task(
+        hass, coordinator.async_apply_plan_changes(), f"{DOMAIN} plan changes"
+    )
     return True
 
 

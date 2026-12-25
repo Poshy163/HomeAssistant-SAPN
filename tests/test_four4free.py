@@ -1,26 +1,23 @@
 """GloBird's FOUR4FREE plan: its bands, daily amounts, and changing over from ZEROHERO."""
 
 from datetime import UTC, date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 import pytest
 
-from custom_components.sapn.const import DOMAIN, FOUR4FREE, NEM_TIME, ZEROHERO
-from custom_components.sapn.tariff import (
-    CRITICAL_PEAK_LINE,
-    FIT_BALANCE_LINE,
-    FIT_FIRST_LINE,
-    OFFPEAK_BALANCE_LINE,
-    OFFPEAK_FIRST_LINE,
-    bill_report,
-    hourly_increments,
-    price_intervals,
-)
+from custom_components.sapn.const import DOMAIN, NEM_TIME
+from custom_components.sapn.tariff import bill_report, hourly_increments
 
-from .test_cycles import PREFIX, _setup
+from .common import ADL, FOUR_WEEKS, PREFIX, globird, price
+from .test_cycles import _setup
 from .test_import import all_sums, backfill, engine, slice_nem12
 
-ADL = ZoneInfo("Australia/Adelaide")
+ZEROHERO, FOUR4FREE = "ZEROHERO", "FOUR4FREE"
+# The lines as GloBird's plan document has them.
+OFFPEAK_FIRST_LINE = "Off-peak Usage - First 30.00 kWh/Day"
+OFFPEAK_BALANCE_LINE = "Off-peak Usage - Balance"
+FIT_FIRST_LINE = "Solar/Generation Feed in (4pm-11pm) - First 30.00 kWh/Day"
+FIT_BALANCE_LINE = "Solar/Generation Feed in (4pm-11pm) - Balance"
+CRITICAL_PEAK_LINE = "Critical Peak - Export ($1/kWh)"
 START = date(2027, 1, 11)
 ONE_DAY = timedelta(days=1)
 
@@ -42,7 +39,7 @@ def lines(report):
 
 def test_a_day_lists_the_plan_document_lines():
     """One kWh each way every hour: 7 peak, 4 free and 13 shoulder in, 7 paid out."""
-    data = price_intervals(nem_days(START, 1, lambda _: 0.5, lambda _: 0.5), ADL, (), START)
+    data = price(nem_days(START, 1, lambda _: 0.5, lambda _: 0.5), globird(START))
     report = bill_report(data, START, START)
     assert [
         (line["description"], line["quantity"], line["rate"], line["total"])
@@ -59,7 +56,7 @@ def test_a_day_lists_the_plan_document_lines():
     ]
     assert report["total"] == 10.61
     assert report["gst"] == 1.02  # (1.98 + 4.47 + 4.72) - (1.80 + 4.06 + 4.29)
-    assert report["zerohero"] == {"earned": [], "missed": [], "pending": [], "nights": []}
+    assert report["daily_credits"] == {"zerohero": {"earned": [], "missed": [], "pending": [], "days": []}}
     assert report["incomplete_days"] == []
 
 
@@ -79,7 +76,7 @@ def test_a_day_lists_the_plan_document_lines():
 )
 def test_bands_follow_the_local_clock(day, clock, band):
     usage = nem_days(day, 1, lambda local: float(local.time() == clock))
-    report = bill_report(price_intervals(usage, ADL, (), START), day, day)
+    report = bill_report(price(usage, globird(START)), day, day)
     used = {line["description"] for line in report["lines"] if line["unit"] == "kWh" and line["quantity"]}
     assert used == {band}
 
@@ -91,7 +88,7 @@ def test_daily_amounts_split_an_interval_and_start_again_each_day():
         lambda local: 4.1 if 11 <= local.hour < 15 else 0.0,
         lambda local: 2.3 if 16 <= local.hour < 23 else 0.0,
     )
-    data = price_intervals(usage, ADL, (), START)
+    data = price(usage, globird(START))
     report = bill_report(data, START, START + ONE_DAY)
     found = lines(report)
     assert found[FOUR4FREE, OFFPEAK_FIRST_LINE] == (60.0, 0.0, 0.0)
@@ -104,14 +101,14 @@ def test_daily_amounts_split_an_interval_and_start_again_each_day():
     assert sum(hour["import_cost"] for hour in hours) == pytest.approx(5.6 * 0.22)
     assert sum(hour["export_credit"] for hour in hours) == pytest.approx(60 * 0.08 + 4.4 * 0.05)
     assert sum(hour["import_offpeak"] for hour in hours) == pytest.approx(65.6)
-    assert sum(hour["export_super"] for hour in hours) == 0
+    assert sum(hour["export_super"] for hour in hours) == 0  # ZEROHERO's
 
 
 def test_the_change_lands_on_nem_midnight():
     """NEM 11 Jan starts at 00:30 in Adelaide, so the half hour from midnight is ZEROHERO's."""
     eve = START - ONE_DAY
     usage = nem_days(eve, 2, lambda local: float(local.date() == START and local.hour == 0))
-    found = lines(bill_report(price_intervals(usage, ADL, (), START), eve, START))
+    found = lines(bill_report(price(usage, globird(START)), eve, START))
     assert found[ZEROHERO, "Shoulder Usage"] == (1.0, 0.495, 0.5)
     assert found[FOUR4FREE, "Shoulder Usage"] == (1.0, 0.363, 0.36)
 
@@ -123,7 +120,7 @@ def test_a_period_on_both_plans_is_its_two_parts_together():
         lambda local: 0.0 if 18 <= local.hour < 21 else 0.2,
         lambda local: 0.3 if 9 <= local.hour < 20 else 0.0,
     )
-    data = price_intervals(usage, ADL, (), START)
+    data = price(usage, globird(START))
     old = bill_report(data, first, START - ONE_DAY)
     new = bill_report(data, START, last)
     both = bill_report(data, first, last)
@@ -131,10 +128,10 @@ def test_a_period_on_both_plans_is_its_two_parts_together():
     assert both["total"] == pytest.approx(old["total"] + new["total"])
     assert both["gst"] == pytest.approx(old["gst"] + new["gst"])
     # ZeroHero nights stop with ZEROHERO, and the change alters nothing before it.
-    assert len(old["zerohero"]["earned"]) == 7
-    assert both["zerohero"] == old["zerohero"]
-    assert new["zerohero"]["nights"] == []
-    assert old == bill_report(price_intervals(usage, ADL), first, START - ONE_DAY)
+    assert len(old["daily_credits"]["zerohero"]["earned"]) == 7
+    assert both["daily_credits"] == old["daily_credits"]
+    assert new["daily_credits"]["zerohero"]["days"] == []
+    assert old == bill_report(price(usage), first, START - ONE_DAY)
 
     hours = hourly_increments(data, ADL).values()
     assert sum(hour["supply_charge"] for hour in hours) == pytest.approx(7 * 2.035 + 7 * 1.98)
@@ -148,7 +145,7 @@ def test_a_recorded_critical_peak_event_pays_on_either_plan():
         (datetime.combine(day, time(17), ADL), datetime.combine(day, time(18), ADL))
         for day in (eve, START)
     ]
-    data = price_intervals(nem_days(eve, 2, exp=lambda _: 0.5), ADL, events, START)
+    data = price(nem_days(eve, 2, exp=lambda _: 0.5), globird(START), events)
     report = bill_report(data, eve, START)
     assert lines(report)[ZEROHERO, CRITICAL_PEAK_LINE] == (1.0, -1.0, -1.0)
     assert lines(report)[FOUR4FREE, CRITICAL_PEAK_LINE] == (1.0, -1.0, -1.0)
@@ -159,10 +156,7 @@ async def test_sensors_and_statistics_in_a_cycle_that_changes_plan(hass, freezer
     """14 Sep to 11 Oct, on FOUR4FREE from 21 Sep, seen on 29 Sep with data to the 28th."""
     text = slice_nem12(nem12_text, last="20260928")
     first, change, last = date(2026, 9, 14), date(2026, 9, 21), date(2026, 9, 28)
-    await _setup(
-        hass, freezer,
-        {"cycle_start": "2026-09-14", "cycle_days": 28, "four4free_start": "2026-09-21"},
-    )
+    await _setup(hass, freezer, {"cycle_start": "2026-09-14", **FOUR_WEEKS}, globird(change))
     await backfill(hass, text)
     await hass.async_block_till_done()
 
@@ -182,7 +176,7 @@ async def test_sensors_and_statistics_in_a_cycle_that_changes_plan(hass, freezer
         - value("critical_peak_credit_this_cycle")
     )
     # Every band sums both plans' lines, each rounded to 0.01 kWh.
-    assert value("peak_import_this_cycle") + value("free_offpeak_import_this_cycle") + value(
+    assert value("peak_import_this_cycle") + value("offpeak_import_this_cycle") + value(
         "shoulder_import_this_cycle"
     ) == pytest.approx(value("grid_import_this_cycle"), abs=0.04)
     assert value("paid_export_this_cycle") + value("unpaid_export_this_cycle") == pytest.approx(
@@ -206,39 +200,3 @@ async def test_sensors_and_statistics_in_a_cycle_that_changes_plan(hass, freezer
 
     supply = await all_sums(hass, "supply_charge")
     assert supply[-1][1] == pytest.approx(21 * 2.035 + 8 * 1.98)  # from 31 Aug
-
-
-async def test_setting_the_change_reprices_stored_data(hass, freezer, nem12_text):
-    """Entered ahead of the change, the date moves only the projection until it arrives."""
-    text = slice_nem12(nem12_text, last="20260928")
-    first, last = date(2026, 9, 14), date(2026, 9, 28)
-    cycle = {"cycle_start": "2026-09-14", "cycle_days": 28}
-    entry = await _setup(hass, freezer, cycle)
-    await backfill(hass, text)
-    await hass.async_block_till_done()
-    old = bill_report(engine(text), first, last)["total"]
-    new = bill_report(engine(text, first), first, last)["total"]
-
-    async def with_change(day, inside_cycle):
-        hass.config_entries.async_update_entry(entry, options={**cycle, "four4free_start": day})
-        await hass.async_block_till_done()
-        plan_change = hass.states.get(PREFIX + "projected_bill").attributes["plan_change"]
-        assert plan_change == (day if inside_cycle else None)
-        return tuple(
-            float(hass.states.get(PREFIX + key).state) for key in ("bill_this_cycle", "projected_bill")
-        )
-
-    # 5 Oct leaves six ZEROHERO days and seven on FOUR4FREE.
-    assert await with_change("2026-10-05", True) == (old, pytest.approx(old + old / 15 * 6 + new / 15 * 7, abs=0.006))
-    # After this cycle's last day the change has nothing to do with it.
-    assert await with_change("2026-10-12", False) == (old, round(old / 15 * 28, 2))
-    # On or before the cycle's first day, every day is on the new plan.
-    assert await with_change("2026-09-14", False) == (new, round(new / 15 * 28, 2))
-
-    before = await all_sums(hass, "supply_charge")
-    await hass.services.async_call(
-        DOMAIN, "fetch", {"start_date": "2026-09-14", "download": False}, blocking=True
-    )
-    after = await all_sums(hass, "supply_charge")
-    assert before[-1][1] == pytest.approx(29 * 2.035)
-    assert after[-1][1] == pytest.approx(14 * 2.035 + 15 * 1.98)

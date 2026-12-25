@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0
+
+Works with any retailer. Until now the code held two GloBird plans, and every meter was priced on them.
+
+- Electricity plans are settings. **Add electricity plan** on the integration's page takes a daily charge, usage prices by time and day, solar feed-in prices, daily amounts after which a price changes, controlled load prices, export bonuses, daily credits, a critical peak export price and a discount. Start from one price all day, SA Power Networks' standard time-of-use hours, a ready-made GloBird ZEROHERO or FOUR4FREE plan, or a copy of a plan you already have.
+- A meter can have any number of plans, each from its first day on. This replaces **First day on FOUR4FREE**.
+- Adding, changing or removing a plan prices the days it touches again from stored data, without a download.
+- Sensors and statistics follow your plans and take their names from them. Without a plan you get your usage in kWh.
+- Billing cycles can be a number of months as well as days, and setup asks for yours.
+- Homes without solar get their latest-day sensors too. Meters with several import or export registers add up, and the controlled load register (E2 unless you change it) can have its own price.
+- The example dashboard works for any plan, without sensors from the author's own system.
+
+**Upgrading:** your meter keeps its sensors, entity IDs, statistics and figures. It gets GloBird's ZEROHERO plan as a setting, and FOUR4FREE from the date you had set. If you are with another retailer, change the plan to yours and the stored days are priced again.
+
+**Breaking changes:**
+
+- In `sapn.bill_report`, `zerohero` is now `daily_credits`, with an entry for each credit: `daily_credits.zerohero`. Its `nights` are now `days`. Each bill line also has a `kind` and a `key`.
+- "Bill this cycle" and "Last bill" no longer have the `zerohero_earned` and `zerohero_missed` attributes. "ZeroHero days this cycle" has the same dates as `earned` and `missed`.
+- To go back to 0.6.0 after upgrading, remove the meter and add it again. The statistics stay.
+
 ## 0.6.0
 
 - FOUR4FREE plan. Set **First day on FOUR4FREE** under **Configure** and every NEM12 date from then on is priced on it: import is free from 11am to 3pm for the first 30 kWh a day and $0.22/kWh after that, peak is $0.638, shoulder $0.363 and supply $1.98 a day. Export from 4pm to 11pm earns $0.08/kWh for the first 30 kWh a day and $0.05 after that. Earlier dates stay on ZEROHERO, and nothing changes while the date is empty.

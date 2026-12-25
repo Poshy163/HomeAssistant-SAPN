@@ -23,7 +23,7 @@ def day300(day: str, quality: str, value: str = "0.1") -> str:
 
 
 def imports(text: str) -> dict[date, list[float | None]]:
-    return {day: entry["imp"] for day, entry in nem12_days(parse_nem12(text), "2001234567", "E1", "B1").items()}
+    return {day: entry["imp"] for day, entry in nem12_days(parse_nem12(text), "2001234567").items()}
 
 
 def test_null_quality_day_is_left_out():
@@ -79,3 +79,42 @@ def test_byte_order_mark_is_ignored(nem12_text):
 def test_non_nem12_is_rejected(text, message):
     with pytest.raises(Nem12Error, match=message):
         parse_nem12(text)
+
+
+E2 = "200,2001234567,E1E2B1,E2,E2,N1,900000002,kWh,30,"
+B1 = "200,2001234567,E1E2B1,B1,B1,N1,900000001,kWh,30,"
+DAY = date(2026, 11, 20)
+
+
+@pytest.mark.parametrize("named", ["E2", " e2 "])
+def test_the_controlled_load_register_is_kept_apart(named):
+    text = nem12(E1, day300("20261120", "A"), E2, day300("20261120", "A", "0.5"), B1, day300("20261120", "A", "0.2"))
+    day = nem12_days(parse_nem12(text), "2001234567", named)[DAY]
+    assert day == {"step": 30, "imp": [0.1] * 48, "exp": [0.2] * 48, "cl": [0.5] * 48}
+
+
+def test_every_other_register_counts_as_normal_use():
+    text = nem12(E1, day300("20261120", "A"), E2, day300("20261120", "A", "0.5"))
+    day = nem12_days(parse_nem12(text), "2001234567")[DAY]
+    assert "cl" not in day and day["exp"] == [None] * 48
+    assert day["imp"] == pytest.approx([0.6] * 48)
+
+
+def test_registers_of_different_interval_lengths_line_up():
+    """A 5-minute meter beside a half-hourly hot water one: its kWh are spread evenly."""
+    fine = "200,2001234567,E1E2,E1,E1,N1,900000001,kWh,5,"
+    for rows in (
+        (E2, day300("20261120", "A", "0.6"), fine, f"300,20261120,{','.join(['0.01'] * 288)},A,,,"),
+        (fine, f"300,20261120,{','.join(['0.01'] * 288)},A,,,", E2, day300("20261120", "A", "0.6")),
+    ):
+        day = nem12_days(parse_nem12(nem12(*rows)), "2001234567", "E2")[DAY]
+        assert day["step"] == 5 and day["imp"] == [0.01] * 288
+        assert day["cl"] == pytest.approx([0.1] * 288)
+
+
+def test_other_meters_in_the_file_are_ignored():
+    other = "200,2009999999,E1,E1,E1,N1,900000009,kWh,30,"
+    text = nem12(other, day300("20261120", "A", "9"), E1, day300("20261120", "A"))
+    assert imports(text)[DAY] == [0.1] * 48
+    with pytest.raises(Nem12Error, match="No energy data for NMI"):
+        nem12_days(parse_nem12(nem12(other, day300("20261120", "A"))), "2001234567")

@@ -1,9 +1,14 @@
-"""Sensors for the SAPN meter data integration."""
+"""Sensors for the SAPN meter data integration.
+
+Every meter gets the metered totals. Money sensors, and those for a rate, bonus
+or credit, exist only when one of the meter's plans has that feature, and take
+their name from the plan.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
 from typing import Any
@@ -15,28 +20,31 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import SapnConfigEntry
-from .const import CURRENCY, DOMAIN, FOUR4FREE, ZEROHERO_MAX_KWH_PER_HOUR, ZEROHERO_WINDOW
+from .const import CURRENCY, DOMAIN
 from .coordinator import SapnCoordinator, SapnStatus
-from .tariff import (
-    CRITICAL_PEAK_LINE,
-    FIT_BALANCE_LINE,
-    FIT_FIRST_LINE,
-    OFFPEAK_BALANCE_LINE,
-    OFFPEAK_FIRST_LINE,
-    cents,
-)
+from .plans import DailyCredit, Plan
+from .tariff import cents
 
-# Each band or window on both plans, so a cycle that changes plan adds up.
-OFFPEAK_LINES = ("Offpeak Usage", OFFPEAK_FIRST_LINE, OFFPEAK_BALANCE_LINE)
-PAID_EXPORT_LINES = ("Solar/Generation Feed in (4pm-11pm)", FIT_FIRST_LINE, FIT_BALANCE_LINE)
+type Report = dict[str, Any] | None
+type LineFilter = Callable[[dict[str, Any]], bool]
+
+IMPORT_KINDS = ("usage", "controlled_load")
+EXPORT_KINDS = ("feed_in", "export_bonus")
 
 
-def _bill_attributes(report: dict[str, Any] | None) -> dict[str, Any] | None:
+def _credit_days(report: Report, key: str, result: str) -> list[str]:
+    """Dates in a report that earned or missed one daily credit."""
+    days = report["daily_credits"].get(key, {}).get(result, []) if report else []
+    return [day if isinstance(day, str) else day["date"] for day in days]
+
+
+def _bill_attributes(report: Report) -> dict[str, Any] | None:
     """Invoice-style attributes shared by the cycle sensors."""
     if report is None:
         return None
@@ -48,29 +56,36 @@ def _bill_attributes(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "gst": report["gst"],
         "import_kwh": report["metered"]["import_kwh"],
         "export_kwh": report["metered"]["export_kwh"],
-        "zerohero_earned": report["zerohero"]["earned"],
-        "zerohero_missed": [item["date"] for item in report["zerohero"]["missed"]],
+        "unpriced_days": report["unpriced_days"],
     }
 
 
 def _current_attributes(status: SapnStatus) -> dict[str, Any] | None:
-    attributes = _bill_attributes(status.cycle)
-    if attributes is None or status.cycle is None:
-        return attributes
+    if status.cycle is None:
+        return None
     return {
-        **attributes,
-        "cycle_start": status.cycle["cycle_start"],
-        "cycle_end": status.cycle["cycle_end"],
-        "days_in_cycle": status.cycle["days_in_cycle"],
-        "data_to": status.cycle["data_to"],
+        **(_bill_attributes(status.cycle) or {}),
+        **{key: status.cycle[key] for key in ("cycle_start", "cycle_end", "days_in_cycle", "data_to")},
     }
 
 
 def _previous_attributes(status: SapnStatus) -> dict[str, Any] | None:
-    attributes = _bill_attributes(status.previous_cycle)
-    if attributes is None or status.previous_cycle is None:
-        return attributes
-    return {**attributes, "complete": status.previous_cycle["complete"]}
+    if status.previous_cycle is None:
+        return None
+    return {
+        **(_bill_attributes(status.previous_cycle) or {}),
+        "complete": status.previous_cycle["complete"],
+    }
+
+
+def _projection_attributes(status: SapnStatus) -> dict[str, Any] | None:
+    if status.cycle is None:
+        return None
+    return {
+        "based_on_days": status.cycle["days"],
+        "cycle_end": status.cycle["cycle_end"],
+        "plan_change": status.cycle["plan_change"],
+    }
 
 
 def _import_attributes(status: SapnStatus) -> dict[str, Any]:
@@ -93,30 +108,13 @@ def _cycle_period_attributes(status: SapnStatus) -> dict[str, Any] | None:
 
 
 def _critical_peak_attributes(status: SapnStatus) -> dict[str, Any] | None:
-    attributes = _cycle_period_attributes(status)
-    if attributes is None or status.cycle is None:
-        return attributes
+    if status.cycle is None:
+        return None
     return {
-        **attributes,
+        **(_cycle_period_attributes(status) or {}),
         "export_kwh": status.cycle["critical_peak"]["export_kwh"],
         "events": status.cycle["critical_peak"]["events"],
     }
-
-
-def _cycle_meter_value(status: SapnStatus, key: str) -> float | None:
-    return status.cycle["metered"][key] if status.cycle is not None else None
-
-
-def _cycle_line_value(
-    status: SapnStatus, descriptions: tuple[str, ...], field: str, multiplier: int = 1
-) -> float | None:
-    if status.cycle is None:
-        return None
-    return cents(
-        multiplier * sum(
-            line[field] for line in status.cycle["lines"] if line["description"] in descriptions
-        )
-    )
 
 
 def _day_attributes(status: SapnStatus) -> dict[str, Any] | None:
@@ -129,37 +127,73 @@ def _day_attributes(status: SapnStatus) -> dict[str, Any] | None:
     }
 
 
-def _latest_night(status: SapnStatus) -> dict[str, Any] | None:
+def _cycle_metered(status: SapnStatus, key: str) -> float | None:
+    return status.cycle["metered"][key] if status.cycle else None
+
+
+def _day_metered(status: SapnStatus, key: str) -> float | None:
+    return status.latest_day["metered"][key] if status.latest_day else None
+
+
+def _cycle_lines(
+    status: SapnStatus, wanted: LineFilter, field_name: str, sign: int = 1
+) -> float | None:
+    """Add up one column of the bill lines a sensor covers, across a change of plan."""
+    if status.cycle is None or status.cycle["total"] is None:
+        return None
+    return cents(
+        sign * sum(line[field_name] for line in status.cycle["lines"] if wanted(line))
+    )
+
+
+def _of_kind(*kinds: str) -> LineFilter:
+    return lambda line: line["kind"] in kinds
+
+
+def _of_rate(key: str, *kinds: str) -> LineFilter:
+    return lambda line: line["kind"] in kinds and line["key"] == key
+
+
+def _has_credit(report: Report, key: str) -> bool:
+    """Whether the plan behind a one-day report pays this daily credit."""
+    return report is not None and any(
+        line["kind"] == "daily_credit" and line["key"] == key for line in report["lines"]
+    )
+
+
+def _credit_evidence(status: SapnStatus, key: str) -> Report:
+    """The latest day's test for one daily credit, once its window has readings."""
     if status.latest_day is None:
         return None
-    return next(iter(status.latest_day["zerohero"]["nights"]), None)
+    return next(iter(status.latest_day["daily_credits"].get(key, {}).get("days", [])), None)
 
 
-def _no_zerohero(status: SapnStatus) -> bool:
-    """No latest day yet, or one on FOUR4FREE, which has no ZeroHero credit."""
-    return status.latest_day is None or status.latest_day["lines"][0]["plan"] == FOUR4FREE
-
-
-def _zerohero_result(status: SapnStatus) -> str | None:
-    if _no_zerohero(status):
+def _credit_result(status: SapnStatus, key: str) -> str | None:
+    if not _has_credit(status.latest_day, key):
         return None
-    night = _latest_night(status)
-    if night is None or not night["complete"]:
+    test = _credit_evidence(status, key)
+    if test is None or not test["complete"]:
         return "pending"
-    return "earned" if night["earned"] else "missed"
+    return "earned" if test["earned"] else "missed"
 
 
-def _zerohero_attributes(status: SapnStatus) -> dict[str, Any] | None:
+def _credit_import(status: SapnStatus, key: str) -> float | None:
+    test = _credit_evidence(status, key)
+    return test["import_kwh"] if test is not None else None
+
+
+def _credit_day_attributes(status: SapnStatus, credit: DailyCredit) -> dict[str, Any] | None:
     attributes = _day_attributes(status)
-    if attributes is None or _no_zerohero(status):
+    if attributes is None or not _has_credit(status.latest_day, credit.key):
         return attributes
-    return {
-        **attributes,
-        "threshold_kwh": round(
-            ZEROHERO_MAX_KWH_PER_HOUR * (ZEROHERO_WINDOW[1] - ZEROHERO_WINDOW[0]), 4
-        ),
-        **(_latest_night(status) or {}),
-    }
+    test = dict(_credit_evidence(status, credit.key) or {})
+    return {**attributes, "threshold_kwh": test.pop("limit_kwh", credit.limit_kwh), **test}
+
+
+def _credit_cycle_attributes(status: SapnStatus, key: str) -> dict[str, Any] | None:
+    if status.cycle is None:
+        return None
+    return {result: _credit_days(status.cycle, key, result) for result in ("earned", "missed")}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -168,197 +202,226 @@ class SapnSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[SapnStatus], Any]
     attributes_fn: Callable[[SapnStatus], dict[str, Any] | None] = lambda status: None
+    placeholders: dict[str, str] = field(default_factory=dict)
 
 
-SENSORS = (
-    *(
-        SapnSensorDescription(
-            key=key,
-            translation_key=key,
-            device_class=SensorDeviceClass.ENERGY,
-            native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            suggested_display_precision=2,
-            value_fn=partial(_cycle_meter_value, key=meter_key),
-            attributes_fn=_cycle_period_attributes,
-        )
-        for key, meter_key in (
-            ("import_this_cycle", "import_kwh"),
-            ("export_this_cycle", "export_kwh"),
-        )
+def _sensor(
+    key: str,
+    value_fn: Callable[[SapnStatus], Any],
+    attributes_fn: Callable[[SapnStatus], dict[str, Any] | None],
+    translation_key: str | None = None,
+    **options: Any,
+) -> SapnSensorDescription:
+    return SapnSensorDescription(
+        key=key,
+        translation_key=translation_key or key,
+        value_fn=value_fn,
+        attributes_fn=attributes_fn,
+        **options,
+    )
+
+
+ENERGY: dict[str, Any] = {
+    "device_class": SensorDeviceClass.ENERGY,
+    "native_unit_of_measurement": UnitOfEnergy.KILO_WATT_HOUR,
+    "suggested_display_precision": 2,
+}
+MONEY: dict[str, Any] = {
+    "device_class": SensorDeviceClass.MONETARY,
+    "native_unit_of_measurement": CURRENCY,
+    "suggested_display_precision": 2,
+}
+
+METER_SENSORS = (
+    _sensor(
+        "import_this_cycle", partial(_cycle_metered, key="import_kwh"),
+        _cycle_period_attributes, **ENERGY,
     ),
-    *(
-        SapnSensorDescription(
-            key=key,
-            translation_key=key,
-            device_class=SensorDeviceClass.ENERGY,
-            native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            suggested_display_precision=2,
-            value_fn=partial(_cycle_line_value, descriptions=descriptions, field="quantity"),
-            attributes_fn=_cycle_period_attributes,
-        )
-        for key, descriptions in (
-            ("peak_import_this_cycle", ("Peak Usage",)),
-            ("offpeak_import_this_cycle", OFFPEAK_LINES),
-            ("shoulder_import_this_cycle", ("Shoulder Usage",)),
-            ("paid_export_this_cycle", PAID_EXPORT_LINES),
-            ("unpaid_export_this_cycle", ("Solar/Generation Feed in (11pm-4pm)",)),
-            ("super_export_this_cycle", ("Super Export top up",)),
-        )
+    _sensor(
+        "export_this_cycle", partial(_cycle_metered, key="export_kwh"),
+        _cycle_period_attributes, **ENERGY,
     ),
-    *(
-        SapnSensorDescription(
-            key=key,
-            translation_key=key,
-            device_class=SensorDeviceClass.MONETARY,
-            native_unit_of_measurement=CURRENCY,
-            suggested_display_precision=2,
-            value_fn=partial(
-                _cycle_line_value, descriptions=descriptions, field="total", multiplier=multiplier
-            ),
-            attributes_fn=_cycle_period_attributes,
-        )
-        for key, descriptions, multiplier in (
-            (
-                "import_cost_this_cycle",
-                ("Peak Usage", "Shoulder Usage", OFFPEAK_BALANCE_LINE),
-                1,
-            ),
-            ("export_credit_this_cycle", (*PAID_EXPORT_LINES, "Super Export top up"), -1),
-            ("supply_charge_this_cycle", ("Daily Charge",), 1),
-            ("zerohero_credit_this_cycle", ("ZeroHero",), -1),
-        )
-    ),
-    SapnSensorDescription(
-        key="critical_peak_credit_this_cycle",
-        translation_key="critical_peak_credit_this_cycle",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement=CURRENCY,
-        suggested_display_precision=2,
-        value_fn=partial(
-            _cycle_line_value, descriptions=(CRITICAL_PEAK_LINE,), field="total", multiplier=-1
-        ),
-        attributes_fn=_critical_peak_attributes,
-    ),
-    SapnSensorDescription(
-        key="latest_complete_day",
-        translation_key="latest_complete_day",
-        device_class=SensorDeviceClass.DATE,
-        value_fn=lambda status: (
+    _sensor(
+        "latest_complete_day",
+        lambda status: (
             date.fromisoformat(status.latest_day["start_date"]) if status.latest_day else None
         ),
-        attributes_fn=_day_attributes,
+        _day_attributes,
+        device_class=SensorDeviceClass.DATE,
     ),
-    *(
-        SapnSensorDescription(
-            key=key,
-            translation_key=key,
-            device_class=SensorDeviceClass.ENERGY,
-            native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            suggested_display_precision=2,
-            value_fn=lambda status, meter_key=meter_key: (
-                status.latest_day["metered"][meter_key] if status.latest_day else None
-            ),
-            attributes_fn=_day_attributes,
-        )
-        for key, meter_key in (
-            ("import_latest_day", "import_kwh"),
-            ("export_latest_day", "export_kwh"),
-        )
+    _sensor(
+        "import_latest_day", partial(_day_metered, key="import_kwh"), _day_attributes, **ENERGY
     ),
-    SapnSensorDescription(
-        key="cost_latest_day",
-        translation_key="cost_latest_day",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement=CURRENCY,
-        suggested_display_precision=2,
-        value_fn=lambda status: status.latest_day["total"] if status.latest_day else None,
-        attributes_fn=_day_attributes,
+    _sensor(
+        "export_latest_day", partial(_day_metered, key="export_kwh"), _day_attributes, **ENERGY
     ),
-    SapnSensorDescription(
-        key="zerohero_latest_day",
-        translation_key="zerohero_latest_day",
-        device_class=SensorDeviceClass.ENUM,
-        options=["earned", "missed", "pending"],
-        value_fn=_zerohero_result,
-        attributes_fn=_zerohero_attributes,
-    ),
-    SapnSensorDescription(
-        key="zerohero_import_latest_day",
-        translation_key="zerohero_import_latest_day",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=3,
-        value_fn=lambda status: (
-            night["import_kwh"] if (night := _latest_night(status)) is not None else None
-        ),
-        attributes_fn=_zerohero_attributes,
-    ),
-    SapnSensorDescription(
-        key="bill_this_cycle",
-        translation_key="bill_this_cycle",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement=CURRENCY,
-        suggested_display_precision=2,
-        value_fn=lambda status: status.cycle["total"] if status.cycle else None,
-        attributes_fn=_current_attributes,
-    ),
-    SapnSensorDescription(
-        key="projected_bill",
-        translation_key="projected_bill",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement=CURRENCY,
-        suggested_display_precision=2,
-        value_fn=lambda status: status.projected_total,
-        attributes_fn=lambda status: (
-            {
-                "based_on_days": status.cycle["days"],
-                "cycle_end": status.cycle["cycle_end"],
-                "plan_change": status.cycle["plan_change"],
-            }
-            if status.cycle
-            else None
-        ),
-    ),
-    SapnSensorDescription(
-        key="last_bill",
-        translation_key="last_bill",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement=CURRENCY,
-        suggested_display_precision=2,
-        value_fn=lambda status: status.previous_cycle["total"] if status.previous_cycle else None,
-        attributes_fn=_previous_attributes,
-    ),
-    SapnSensorDescription(
-        key="zerohero_this_cycle",
-        translation_key="zerohero_this_cycle",
-        value_fn=lambda status: (
-            len(status.cycle["zerohero"]["earned"]) if status.cycle else None
-        ),
-        attributes_fn=lambda status: (
-            {
-                "earned": status.cycle["zerohero"]["earned"],
-                "missed": [item["date"] for item in status.cycle["zerohero"]["missed"]],
-            }
-            if status.cycle
-            else None
-        ),
-    ),
-    SapnSensorDescription(
-        key="data_through",
-        translation_key="data_through",
+    _sensor(
+        "data_through",
+        lambda status: status.data_through,
+        lambda status: None,
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda status: status.data_through,
     ),
-    SapnSensorDescription(
-        key="last_success",
-        translation_key="last_success",
+    _sensor(
+        "last_success",
+        lambda status: status.last_success,
+        _import_attributes,
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda status: status.last_success,
-        attributes_fn=_import_attributes,
     ),
 )
+
+BILL_SENSORS = (
+    _sensor(
+        "bill_this_cycle",
+        lambda status: status.cycle["total"] if status.cycle else None,
+        _current_attributes,
+        **MONEY,
+    ),
+    _sensor(
+        "projected_bill", lambda status: status.projected_total, _projection_attributes, **MONEY
+    ),
+    _sensor(
+        "last_bill",
+        lambda status: status.previous_cycle["total"] if status.previous_cycle else None,
+        _previous_attributes,
+        **MONEY,
+    ),
+    _sensor(
+        "import_cost_this_cycle",
+        partial(_cycle_lines, wanted=_of_kind(*IMPORT_KINDS), field_name="total"),
+        _cycle_period_attributes,
+        **MONEY,
+    ),
+    _sensor(
+        "supply_charge_this_cycle",
+        partial(_cycle_lines, wanted=_of_kind("supply"), field_name="total"),
+        _cycle_period_attributes,
+        **MONEY,
+    ),
+    _sensor(
+        "cost_latest_day",
+        lambda status: status.latest_day["total"] if status.latest_day else None,
+        _day_attributes,
+        **MONEY,
+    ),
+)
+
+
+def _rate_sensors(plan: Plan) -> Iterable[SapnSensorDescription]:
+    """Sensors for what one plan charges and pays for."""
+    for rate in (*plan.usage.rates, *plan.controlled_load.rates):
+        yield _sensor(
+            f"{rate.key}_import_this_cycle",
+            partial(_cycle_lines, wanted=_of_rate(rate.key, *IMPORT_KINDS), field_name="quantity"),
+            _cycle_period_attributes,
+            "rate_import_this_cycle",
+            placeholders={"rate": rate.name},
+            **ENERGY,
+        )
+    if plan.feed_in.rates or plan.export_bonus:
+        yield _sensor(
+            "export_credit_this_cycle",
+            partial(_cycle_lines, wanted=_of_kind(*EXPORT_KINDS), field_name="total", sign=-1),
+            _cycle_period_attributes,
+            **MONEY,
+        )
+    if any(rate.price or rate.price_after for rate in plan.feed_in.rates):
+        yield _sensor(
+            "paid_export_this_cycle",
+            partial(
+                _cycle_lines,
+                wanted=lambda line: line["kind"] == "feed_in" and line["rate"] != 0,
+                field_name="quantity",
+            ),
+            _cycle_period_attributes,
+            **ENERGY,
+        )
+    if any(0 in (rate.price, rate.price_after) for rate in plan.feed_in.rates):
+        yield _sensor(
+            "unpaid_export_this_cycle",
+            partial(
+                _cycle_lines,
+                wanted=lambda line: line["kind"] == "feed_in" and line["rate"] == 0,
+                field_name="quantity",
+            ),
+            _cycle_period_attributes,
+            **ENERGY,
+        )
+    for bonus in plan.export_bonus:
+        yield _sensor(
+            f"{bonus.key}_export_this_cycle",
+            partial(_cycle_lines, wanted=_of_rate(bonus.key, "export_bonus"), field_name="quantity"),
+            _cycle_period_attributes,
+            "bonus_export_this_cycle",
+            placeholders={"bonus": bonus.name},
+            **ENERGY,
+        )
+    if plan.event_rate:
+        yield _sensor(
+            "critical_peak_credit_this_cycle",
+            partial(_cycle_lines, wanted=_of_kind("event"), field_name="total", sign=-1),
+            _critical_peak_attributes,
+            **MONEY,
+        )
+    if plan.discount:
+        yield _sensor(
+            "discount_this_cycle",
+            partial(_cycle_lines, wanted=_of_kind("discount"), field_name="total", sign=-1),
+            _cycle_period_attributes,
+            **MONEY,
+        )
+
+
+def _credit_sensors(credit: DailyCredit) -> Iterable[SapnSensorDescription]:
+    """Sensors for one daily credit: the cycle's total and days, and the latest day."""
+    key, names = credit.key, {"placeholders": {"credit": credit.name}}
+    yield _sensor(
+        f"{key}_credit_this_cycle",
+        partial(_cycle_lines, wanted=_of_rate(key, "daily_credit"), field_name="total", sign=-1),
+        _cycle_period_attributes,
+        "credit_this_cycle",
+        **names,
+        **MONEY,
+    )
+    yield _sensor(
+        f"{key}_this_cycle",
+        lambda status: len(_credit_days(status.cycle, key, "earned")) if status.cycle else None,
+        partial(_credit_cycle_attributes, key=key),
+        "credit_days_this_cycle",
+        **names,
+    )
+    yield _sensor(
+        f"{key}_latest_day",
+        partial(_credit_result, key=key),
+        partial(_credit_day_attributes, credit=credit),
+        "credit_latest_day",
+        device_class=SensorDeviceClass.ENUM,
+        options=["earned", "missed", "pending"],
+        **names,
+    )
+    yield _sensor(
+        f"{key}_import_latest_day",
+        partial(_credit_import, key=key),
+        partial(_credit_day_attributes, credit=credit),
+        "credit_import_latest_day",
+        **names,
+        **{**ENERGY, "suggested_display_precision": 3},
+    )
+
+
+def sensors_for(plans: Iterable[Plan]) -> list[SapnSensorDescription]:
+    """The sensors a meter on these plans needs, oldest plan first.
+
+    A feature that several plans share gets one sensor, named by the newest.
+    """
+    found = {description.key: description for description in METER_SENSORS}
+    for plan in plans:
+        found.update({description.key: description for description in BILL_SENSORS})
+        found.update({description.key: description for description in _rate_sensors(plan)})
+        for credit in plan.daily_credits:
+            found.update({description.key: description for description in _credit_sensors(credit)})
+    return list(found.values())
 
 
 async def async_setup_entry(
@@ -366,9 +429,15 @@ async def async_setup_entry(
     entry: SapnConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add the sensors."""
+    """Add the sensors, and drop those for features no plan has any more."""
     coordinator = entry.runtime_data
-    async_add_entities(SapnSensor(coordinator, description) for description in SENSORS)
+    entities = [SapnSensor(coordinator, description) for description in sensors_for(coordinator.plans)]
+    current = {entity.unique_id for entity in entities}
+    registry = er.async_get(hass)
+    for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if registered.unique_id not in current:
+            registry.async_remove(registered.entity_id)
+    async_add_entities(entities)
 
 
 class SapnSensor(CoordinatorEntity[SapnCoordinator], SensorEntity):
@@ -378,7 +447,7 @@ class SapnSensor(CoordinatorEntity[SapnCoordinator], SensorEntity):
     # Invoice lines and date lists are for cards, not for history.
     _unrecorded_attributes = frozenset(
         {
-            "lines", "zerohero_earned", "zerohero_missed", "earned", "missed", "events",
+            "lines", "earned", "missed", "events",
             "import_by_hour", "export_by_hour", "import_by_half_hour", "export_by_half_hour",
         }
     )
@@ -389,6 +458,7 @@ class SapnSensor(CoordinatorEntity[SapnCoordinator], SensorEntity):
         self.entity_description = description
         nmi = coordinator.nmi[:10]
         self._attr_unique_id = f"{nmi}_{description.key}"
+        self._attr_translation_placeholders = description.placeholders
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, nmi)},
             name=f"SAPN meter {coordinator.nmi}",

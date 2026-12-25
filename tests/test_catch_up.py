@@ -5,15 +5,15 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
-from custom_components.sapn.const import CATCH_UP_RETRIES, CONF_NMI, CONF_RUN_TIMES, DOMAIN
+from custom_components.sapn.const import CATCH_UP_RETRIES, CONF_RUN_TIMES
 from custom_components.sapn.coordinator import catch_up_delay
 from custom_components.sapn.portal import SapnAuthError
 
-from .test_import import FETCH, NMI, slice_nem12
+from .common import FETCH, meter
+from .test_import import slice_nem12
 
 DATA_UP_TO = "sensor.sapn_meter_20012345678_data_up_to"
 
@@ -23,13 +23,9 @@ async def entry(hass, freezer):
     await hass.config.async_set_time_zone("Australia/Adelaide")
     # 12:30 in Adelaide, 13:00 on NEM12 date 29 Sep: yesterday is NEM12 28 Sep.
     freezer.move_to("2026-09-29T03:00:00+00:00")
-    config_entry = MockConfigEntry(
-        domain=DOMAIN, unique_id=NMI[:10], title=f"SAPN {NMI}",
-        data={CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw", CONF_NMI: NMI},
-        # Tests start at 12:30 and stay within the next day's morning, so a
-        # noon run keeps the timed runs out of their way.
-        options={CONF_RUN_TIMES: "12:00"},
-    )
+    # Tests start at 12:30 and stay within the next day's morning, so a
+    # noon run keeps the timed runs out of their way.
+    config_entry = meter({CONF_RUN_TIMES: "12:00"})
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()

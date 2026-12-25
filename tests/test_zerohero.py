@@ -1,11 +1,11 @@
-"""GloBird's ZeroHero rule: under 0.09 kWh across the 6-9pm window."""
+"""Daily credits, by GloBird's ZeroHero rule: under 0.09 kWh across the 6-9pm window."""
 
 from datetime import UTC, date, datetime, timedelta
-from zoneinfo import ZoneInfo
 
-from custom_components.sapn.tariff import bill_report, price_intervals
+from custom_components.sapn.tariff import bill_report
 
-ADL = ZoneInfo("Australia/Adelaide")
+from .common import ADL, price
+
 STEP = timedelta(minutes=5)
 
 
@@ -26,7 +26,7 @@ def night(day: date, per_hour: dict[int, float], export: float = 0.0, gap_at: in
 
 def verdict(per_hour, **kwargs):
     day = date(2026, 9, 18)
-    return price_intervals(night(day, per_hour, **kwargs), ADL).zerohero[day]
+    return price(night(day, per_hour, **kwargs)).credits["zerohero"][day]
 
 
 def test_one_busy_hour_still_earns_when_window_is_under_limit():
@@ -53,11 +53,11 @@ def test_gap_in_window_is_pending_not_earned():
 
 def test_bill_report_lists_every_night_with_hourly_import_and_export():
     day = date(2026, 9, 18)
-    data = price_intervals(night(day, {18: 0.045, 19: 0.02, 20: 0.02}, export=0.3), ADL)
-    report = bill_report(data, day, day)
-    nights = report["zerohero"]["nights"]
+    data = price(night(day, {18: 0.045, 19: 0.02, 20: 0.02}, export=0.3))
+    zerohero = bill_report(data, day, day)["daily_credits"]["zerohero"]
+    nights = zerohero["days"]
     assert [n["date"] for n in nights] == ["2026-09-18"]
-    assert nights[0]["earned"] is True
+    assert nights[0]["earned"] is True and nights[0]["limit_kwh"] == 0.09
     assert nights[0]["import_kwh"] == 0.085 and nights[0]["export_kwh"] == 0.3
     assert nights[0]["import_by_hour"] == {"18": 0.045, "19": 0.02, "20": 0.02}
     assert set(nights[0]["export_by_hour"]) == {"18", "19", "20"}
@@ -65,7 +65,7 @@ def test_bill_report_lists_every_night_with_hourly_import_and_export():
     assert list(halves) == ["18:00", "18:30", "19:00", "19:30", "20:00", "20:30"]
     assert round(halves["18:00"] + halves["18:30"], 4) == 0.045
     assert round(sum(nights[0]["export_by_half_hour"].values()), 4) == 0.3
-    assert report["zerohero"]["earned"] == ["2026-09-18"]
+    assert zerohero["earned"] == ["2026-09-18"]
 
 
 def test_rounding_is_half_up_like_the_invoice():
@@ -92,7 +92,7 @@ def test_super_export_quantity_rounds_half_up():
         else:
             exp = 0.0
         intervals.append((moment, 0.0, exp))
-    report = bill_report(price_intervals(intervals, ADL), day, day)
+    report = bill_report(price(intervals), day, day)
     super_line = next(line for line in report["lines"] if line["description"] == "Super Export top up")
     assert super_line["quantity"] == 1.84
     assert super_line["total"] == -0.15

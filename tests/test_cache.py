@@ -2,17 +2,15 @@
 
 from datetime import UTC, date, datetime, time, timedelta
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from custom_components.sapn.const import DOMAIN, NEM_TIME
 from custom_components.sapn.coordinator import day_complete, replaces
-from custom_components.sapn.tariff import bill_report, price_intervals
+from custom_components.sapn.tariff import bill_report
 
-from .test_import import FETCH, entry  # noqa: F401  (entry is a fixture)
-
-ADL = ZoneInfo("Australia/Adelaide")
+from .common import FETCH, price
+from .test_import import entry  # noqa: F401  (entry is a fixture)
 
 
 def day(step: int, fill: float | None = 0.1, gaps: int = 0) -> dict:
@@ -86,12 +84,13 @@ def test_half_hourly_day_bills_the_same_as_five_minute_data():
     five = intervals(date(2026, 11, 22), 5, 0.001, 0.0)
     half = intervals(date(2026, 11, 23), 30, 0.001, 0.0)
     as_five = intervals(date(2026, 11, 23), 5, 0.001, 0.0)
-    mixed = bill_report(price_intervals(five + half, ADL), date(2026, 11, 22), date(2026, 11, 23))
-    fine = bill_report(price_intervals(five + as_five, ADL), date(2026, 11, 22), date(2026, 11, 23))
+    mixed = bill_report(price(five + half), date(2026, 11, 22), date(2026, 11, 23))
+    fine = bill_report(price(five + as_five), date(2026, 11, 22), date(2026, 11, 23))
     assert mixed["incomplete_days"] == []
     assert mixed["lines"] == fine["lines"]
     assert mixed["total"] == fine["total"]
-    nights = {night["date"]: night for night in mixed["zerohero"]["nights"]}
+    mixed, fine = (report["daily_credits"]["zerohero"] for report in (mixed, fine))
+    nights = {night["date"]: night for night in mixed["days"]}
     assert nights["2026-11-23"]["complete"] is True
     assert nights["2026-11-23"]["earned"] is True  # 0.006 kWh across the window
-    assert mixed["zerohero"]["earned"] == fine["zerohero"]["earned"]
+    assert mixed["earned"] == fine["earned"]

@@ -3,36 +3,40 @@
 import math
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import list_statistic_ids, statistics_during_period
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
-from custom_components.sapn.const import ALL_STATS, CONF_NMI, DOMAIN, NEM_TIME
+from custom_components.sapn.const import DOMAIN, NEM_TIME
 from custom_components.sapn.importer import statistic_id
 from custom_components.sapn.nem12 import nem12_days, parse_nem12
 from custom_components.sapn.portal import SapnAuthError
-from custom_components.sapn.tariff import bill_report, hourly_increments, price_intervals
+from custom_components.sapn.tariff import bill_report, hourly_increments
 
-ADL = ZoneInfo("Australia/Adelaide")
-NMI = "20012345678"
-FETCH = "custom_components.sapn.coordinator.fetch_nem12"
+from .common import ADL, FETCH, NMI, globird, meter, price
+
+# Charts and the Energy dashboard refer to these ids, so GloBird's plans must keep giving them.
+ALL_STATS = (
+    "grid_import", "grid_export", "import_peak", "import_offpeak", "import_shoulder",
+    "export_4pm_11pm", "export_11pm_4pm", "export_super", "export_critical_peak",
+    "import_cost", "export_credit", "supply_charge", "zerohero_credit", "critical_peak_credit",
+    "bill_total",
+)
 
 
-def engine(text: str, four4free_start: date | None = None):
+def engine(text: str, change: date | None = None):
+    """Price a NEM12 file on GloBird's plans without Home Assistant."""
     intervals = []
-    for day, entry in nem12_days(parse_nem12(text), NMI, "E1", "B1").items():
+    for day, entry in nem12_days(parse_nem12(text), NMI).items():
         for index, (imp, exp) in enumerate(zip(entry["imp"], entry["exp"], strict=True)):
             if imp is None and exp is None:
                 continue
             naive = datetime.combine(day, datetime.min.time()) + timedelta(minutes=index * entry["step"])
             intervals.append((naive.replace(tzinfo=NEM_TIME).astimezone(UTC), imp or 0.0, exp or 0.0))
-    return price_intervals(intervals, ADL, (), four4free_start)
+    return price(intervals, globird(change))
 
 
 def slice_nem12(text: str, first: str | None = None, last: str | None = None) -> str:
@@ -70,10 +74,7 @@ async def all_sums(hass, key: str) -> list[tuple[float, float]]:
 async def entry(hass, freezer):
     await hass.config.async_set_time_zone("Australia/Adelaide")
     freezer.move_to("2026-09-29T00:30:00+00:00")  # 10:00 in Adelaide
-    config_entry = MockConfigEntry(
-        domain=DOMAIN, unique_id=NMI[:10], title=f"SAPN {NMI}",
-        data={CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw", CONF_NMI: NMI},
-    )
+    config_entry = meter()
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
@@ -157,7 +158,7 @@ async def test_bill_report_matches_engine(hass, entry, nem12_text):
 def test_credits_that_round_away_are_zero_not_negative_zero():
     """0.04 kWh of super export earns -$0.0032, which must total 0.0, not -0.0 ("$-0.00")."""
     six_pm = datetime(2026, 9, 28, 18, 0, tzinfo=ADL)
-    priced = price_intervals([(six_pm.astimezone(UTC), 0.0, 0.04)], ADL)
+    priced = price([(six_pm.astimezone(UTC), 0.0, 0.04)])
     report = bill_report(priced, date(2026, 9, 28), date(2026, 9, 28))
     lines = {line["description"]: line for line in report["lines"]}
     assert lines["Super Export top up"]["quantity"] == 0.04

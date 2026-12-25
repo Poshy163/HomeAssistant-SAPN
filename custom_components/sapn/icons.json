@@ -10,9 +10,6 @@
       "last_bill": {
         "default": "mdi:receipt-text-check"
       },
-      "zerohero_this_cycle": {
-        "default": "mdi:cash-plus"
-      },
       "critical_peak_credit_this_cycle": {
         "default": "mdi:flash-alert"
       },
@@ -21,6 +18,9 @@
       },
       "last_success": {
         "default": "mdi:cloud-check"
+      },
+      "credit_days_this_cycle": {
+        "default": "mdi:cash-plus"
       }
     }
   },

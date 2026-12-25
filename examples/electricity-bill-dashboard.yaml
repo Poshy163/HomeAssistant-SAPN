@@ -18,18 +18,11 @@ views:
             entity: sensor.sapn_meter_20012345678_projected_bill
             name: Projected
           - type: tile
-            entity: sensor.sapn_meter_20012345678_zerohero_days_this_cycle
-            name: ZeroHero days
+            entity: sensor.sapn_meter_20012345678_grid_import_this_cycle
+            name: Import
           - type: tile
-            entity: sensor.sapn_meter_20012345678_last_bill
-            name: Last bill
-          - type: tile
-            entity: sensor.sapn_meter_20012345678_critical_peak_credit_this_cycle
-            name: Critical peak credit
-            visibility:
-              - condition: numeric_state
-                entity: sensor.sapn_meter_20012345678_critical_peak_credit_this_cycle
-                above: 0
+            entity: sensor.sapn_meter_20012345678_grid_export_this_cycle
+            name: Export
           - type: markdown
             grid_options:
               columns: full
@@ -39,44 +32,81 @@ views:
               {%- macro money(v) -%}{{ ('-$%.2f' | format(-v)) if v < 0 else ('$%.2f' | format(v)) }}{%- endmacro -%}
               {%- macro rate(v) -%}{{ ('-$%.5f' | format(-v)) if v < 0 else ('$%.5f' | format(v)) }}{%- endmacro -%}
               {%- macro day(d) -%}{{ strptime(d, '%Y-%m-%d').strftime('%-d %b') }}{%- endmacro -%}
+              {%- set plans = (lines or []) | map(attribute='plan') | unique | list -%}
               {%- if lines -%}
               **{{ day(state_attr(e, 'cycle_start')) }} to {{ day(state_attr(e, 'cycle_end')) }}** · {{ state_attr(e, 'days') }} of {{ state_attr(e, 'days_in_cycle') }} days billed · SAPN data to {{ day(state_attr(e, 'data_to')) if state_attr(e, 'data_to') else 'none yet' }}
 
               | Line | Quantity | Rate | Total |
               |:--|--:|--:|--:|
               {%- for l in lines %}
-              | {{ l.description }} | {{ ('%.2f' | format(l.quantity)) if l.unit == 'kWh' else l.quantity }} {{ 'Day' if l.unit == 'Days' and l.quantity == 1 else l.unit }} | {{ rate(l.rate) }} | {{ money(l.total) }} |
+              {%- if plans | length > 1 and loop.changed(l.plan) %}
+              | **{{ l.plan }}** | | | |
+              {%- endif %}
+              | {{ l.description }} | {{ ('%.2f' if l.unit == 'kWh' else '%g') | format(l.quantity) }} {{ 'Day' if l.unit == 'Days' and l.quantity == 1 else l.unit }} | {{ rate(l.rate) if l.unit != '%' }} | {{ money(l.total) }} |
               {%- endfor %}
               | **Total** (incl. {{ money(state_attr(e, 'gst')) }} GST) | | | **{{ money(states(e) | float(0)) }}** |
-
-              Metered import {{ '%.2f' | format(state_attr(e, 'import_kwh')) }} kWh, export {{ '%.2f' | format(state_attr(e, 'export_kwh')) }} kWh. {%- set missed = state_attr(e, 'zerohero_missed') or [] %} ZeroHero missed: {% for d in missed %}{{ day(d) }}{{ ', ' if not loop.last }}{% endfor %}{{ 'none' if not missed }}.
               {%- else -%}
-              No billing cycle yet. Set **Billing cycle start** under the SAPN integration's **Configure**.
+              No bill yet. It needs **Billing cycle start**, under the SAPN integration's **Configure**, and a first download.
               {%- endif %}
 
       - type: grid
         cards:
           - type: heading
-            heading: Today (live estimate)
+            heading: Last bill
             heading_style: title
           - type: tile
-            entity: sensor.electricity_cost_today
-            name: Cost today
-          - type: tile
-            entity: sensor.zerohero_status
-            name: ZeroHero
-          - type: tile
-            entity: sensor.grid_import_price
-            name: Import price
-          - type: tile
-            entity: sensor.grid_export_price
-            name: Export price
+            entity: sensor.sapn_meter_20012345678_last_bill
+            name: Last bill
+            grid_options:
+              columns: full
           - type: markdown
             grid_options:
               columns: full
-            content: >-
-              Live figures come from the AlphaESS meter and read about 2% low on import.
-              SAPN's figures above are what GloBird bills, and arrive a day later.
+            content: |-
+              {%- set e = 'sensor.sapn_meter_20012345678_last_bill' -%}
+              {%- set lines = state_attr(e, 'lines') -%}
+              {%- macro money(v) -%}{{ ('-$%.2f' | format(-v)) if v < 0 else ('$%.2f' | format(v)) }}{%- endmacro -%}
+              {%- macro rate(v) -%}{{ ('-$%.5f' | format(-v)) if v < 0 else ('$%.5f' | format(v)) }}{%- endmacro -%}
+              {%- macro day(d) -%}{{ strptime(d, '%Y-%m-%d').strftime('%-d %b') }}{%- endmacro -%}
+              {%- set plans = (lines or []) | map(attribute='plan') | unique | list -%}
+              {%- if lines -%}
+              **{{ day(state_attr(e, 'start_date')) }} to {{ day(state_attr(e, 'end_date')) }}**{{ '' if state_attr(e, 'complete') else ' · some days have no data or no prices' }}
+
+              | Line | Quantity | Rate | Total |
+              |:--|--:|--:|--:|
+              {%- for l in lines %}
+              {%- if plans | length > 1 and loop.changed(l.plan) %}
+              | **{{ l.plan }}** | | | |
+              {%- endif %}
+              | {{ l.description }} | {{ ('%.2f' if l.unit == 'kWh' else '%g') | format(l.quantity) }} {{ 'Day' if l.unit == 'Days' and l.quantity == 1 else l.unit }} | {{ rate(l.rate) if l.unit != '%' }} | {{ money(l.total) }} |
+              {%- endfor %}
+              | **Total** (incl. {{ money(state_attr(e, 'gst')) }} GST) | | | **{{ money(states(e) | float(0)) }}** |
+              {%- else -%}
+              No previous cycle yet.
+              {%- endif %}
+          - type: heading
+            heading: Latest day
+            heading_style: title
+          - type: tile
+            entity: sensor.sapn_meter_20012345678_latest_complete_day
+            name: Date
+          - type: tile
+            entity: sensor.sapn_meter_20012345678_cost_latest_day
+            name: Cost
+          - type: tile
+            entity: sensor.sapn_meter_20012345678_grid_import_latest_day
+            name: Import
+          - type: tile
+            entity: sensor.sapn_meter_20012345678_grid_export_latest_day
+            name: Export
+          - type: entities
+            grid_options:
+              columns: full
+            entities:
+              - entity: sensor.sapn_meter_20012345678_data_up_to
+                name: SAPN data up to
+              - entity: sensor.sapn_meter_20012345678_last_successful_import
+                name: Last successful import
 
       - type: grid
         cards:
@@ -96,7 +126,23 @@ views:
               - entity: sapn:2001234567_bill_total
                 name: Bill
           - type: statistics-graph
-            title: Grid import by band
+            title: Charges and credits
+            grid_options:
+              columns: full
+            chart_type: bar
+            period: day
+            days_to_show: 35
+            stat_types:
+              - change
+            entities:
+              - entity: sapn:2001234567_import_cost
+                name: Import cost
+              - entity: sapn:2001234567_supply_charge
+                name: Supply charge
+              - entity: sapn:2001234567_export_credit
+                name: Export credit
+          - type: statistics-graph
+            title: Import by price
             grid_options:
               columns: full
             chart_type: bar
@@ -107,89 +153,21 @@ views:
             entities:
               - entity: sapn:2001234567_import_peak
                 name: Peak
-              - entity: sapn:2001234567_import_shoulder
-                name: Shoulder
               - entity: sapn:2001234567_import_offpeak
-                name: Offpeak (free)
+                name: Off-peak
+              - entity: sapn:2001234567_import_solar_sponge
+                name: Solar sponge
           - type: statistics-graph
-            title: Grid export by window
+            title: Import and export
             grid_options:
               columns: full
             chart_type: bar
-            period: day
-            days_to_show: 35
-            stat_types:
-              - change
-            entities:
-              - entity: sapn:2001234567_export_super
-                name: 6-9pm super top-up (ZEROHERO)
-              - entity: sapn:2001234567_export_4pm_11pm
-                name: 4-11pm (paid)
-              - entity: sapn:2001234567_export_11pm_4pm
-                name: 11pm-4pm (unpaid)
-          - type: statistics-graph
-            title: Credits
-            grid_options:
-              columns: full
-            chart_type: bar
-            period: day
-            days_to_show: 35
-            stat_types:
-              - change
-            entities:
-              - entity: sapn:2001234567_zerohero_credit
-                name: ZeroHero
-              - entity: sapn:2001234567_critical_peak_credit
-                name: Critical peak
-
-      - type: grid
-        cards:
-          - type: heading
-            heading: Last bill
-            heading_style: title
-          - type: markdown
-            grid_options:
-              columns: full
-            content: |-
-              {%- set e = 'sensor.sapn_meter_20012345678_last_bill' -%}
-              {%- set lines = state_attr(e, 'lines') -%}
-              {%- macro money(v) -%}{{ ('-$%.2f' | format(-v)) if v < 0 else ('$%.2f' | format(v)) }}{%- endmacro -%}
-              {%- macro rate(v) -%}{{ ('-$%.5f' | format(-v)) if v < 0 else ('$%.5f' | format(v)) }}{%- endmacro -%}
-              {%- macro day(d) -%}{{ strptime(d, '%Y-%m-%d').strftime('%-d %b') }}{%- endmacro -%}
-              {%- if lines -%}
-              **{{ day(state_attr(e, 'start_date')) }} to {{ day(state_attr(e, 'end_date')) }}**{{ '' if state_attr(e, 'complete') else ' · still waiting on SAPN data' }}
-
-              | Line | Quantity | Rate | Total |
-              |:--|--:|--:|--:|
-              {%- for l in lines %}
-              | {{ l.description }} | {{ ('%.2f' | format(l.quantity)) if l.unit == 'kWh' else l.quantity }} {{ 'Day' if l.unit == 'Days' and l.quantity == 1 else l.unit }} | {{ rate(l.rate) }} | {{ money(l.total) }} |
-              {%- endfor %}
-              | **Total** (incl. {{ money(state_attr(e, 'gst')) }} GST) | | | **{{ money(states(e) | float(0)) }}** |
-              {%- else -%}
-              No previous cycle yet.
-              {%- endif %}
-          - type: heading
-            heading: Meter check
-            heading_style: subtitle
-          - type: statistics-graph
-            title: Grid import, SAPN vs AlphaESS
-            grid_options:
-              columns: full
-            chart_type: line
             period: day
             days_to_show: 35
             stat_types:
               - change
             entities:
               - entity: sapn:2001234567_grid_import
-                name: SAPN (billed)
-              - entity: sensor.alphaess_total_energy_consumption_from_grid_meter
-                name: AlphaESS CT
-          - type: entities
-            grid_options:
-              columns: full
-            entities:
-              - entity: sensor.sapn_meter_20012345678_data_up_to
-                name: SAPN data up to
-              - entity: sensor.sapn_meter_20012345678_last_successful_import
-                name: Last successful import
+                name: Import
+              - entity: sapn:2001234567_grid_export
+                name: Export

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta, tzinfo
 
 from homeassistant.components.recorder import get_instance
@@ -17,7 +18,9 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.core import HomeAssistant
 
-from .const import ALL_STATS, CURRENCY, DOMAIN, ENERGY_STATS, MONEY_STATS
+from .const import CURRENCY, DOMAIN
+from .plans import Plan
+from .tariff import energy_statistics, money_statistics
 
 
 def statistic_id(nmi: str, key: str) -> str:
@@ -25,21 +28,24 @@ def statistic_id(nmi: str, key: str) -> str:
     return f"{DOMAIN}:{nmi[:10].lower()}_{key}"
 
 
-def statistic_metadata(nmi: str, key: str) -> StatisticMetaData:
-    """Metadata for one SAPN statistic."""
-    if key in ENERGY_STATS:
-        name, unit, unit_class = ENERGY_STATS[key], "kWh", "energy"
-    else:
-        name, unit, unit_class = MONEY_STATS[key], CURRENCY, None
-    return StatisticMetaData(
-        has_sum=True,
-        mean_type=StatisticMeanType.NONE,
-        name=f"SAPN {nmi[:10]} {name}",
-        source=DOMAIN,
-        statistic_id=statistic_id(nmi, key),
-        unit_class=unit_class,
-        unit_of_measurement=unit,
-    )
+def statistics_for(nmi: str, plans: Sequence[Plan]) -> dict[str, StatisticMetaData]:
+    """Every statistic these plans need: key to metadata."""
+
+    def metadata(key: str, name: str, unit: str, unit_class: str | None) -> StatisticMetaData:
+        return StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name=f"SAPN {nmi[:10]} {name}",
+            source=DOMAIN,
+            statistic_id=statistic_id(nmi, key),
+            unit_class=unit_class,
+            unit_of_measurement=unit,
+        )
+
+    return {
+        **{key: metadata(key, name, "kWh", "energy") for key, name in energy_statistics(plans).items()},
+        **{key: metadata(key, name, CURRENCY, None) for key, name in money_statistics(plans).items()},
+    }
 
 
 async def async_last_day(hass: HomeAssistant, nmi: str, local_tz: tzinfo) -> date | None:
@@ -54,13 +60,15 @@ async def async_last_day(hass: HomeAssistant, nmi: str, local_tz: tzinfo) -> dat
     return datetime.fromtimestamp(rows[0]["start"], tz=UTC).astimezone(local_tz).date()
 
 
-async def async_base_sums(hass: HomeAssistant, nmi: str, before: datetime) -> dict[str, float]:
-    """Running total of every statistic just before `before`.
+async def async_base_sums(
+    hass: HomeAssistant, nmi: str, keys: Iterable[str], before: datetime
+) -> dict[str, float]:
+    """Running total of each statistic just before `before`, 0 if it has none.
 
     Reads hourly rows: for day, week and month periods the recorder stretches
     end_time to the end of that calendar period, which would pull in later sums.
     """
-    wanted = {statistic_id(nmi, key): key for key in ALL_STATS}
+    wanted = {statistic_id(nmi, key): key for key in keys}
     found: dict[str, float] = {}
     for lookback in (timedelta(days=2), timedelta(days=3650)):
         missing = set(wanted) - set(found)
@@ -86,6 +94,7 @@ async def async_base_sums(hass: HomeAssistant, nmi: str, before: datetime) -> di
 async def async_import(
     hass: HomeAssistant,
     nmi: str,
+    plans: Sequence[Plan],
     increments: dict[datetime, dict[str, float]],
     first_hour: datetime,
 ) -> tuple[datetime, datetime, int] | None:
@@ -93,13 +102,14 @@ async def async_import(
     hours = sorted(hour for hour in increments if hour >= first_hour)
     if not hours:
         return None
-    bases = await async_base_sums(hass, nmi, hours[0])
-    for key in ALL_STATS:
+    statistics = statistics_for(nmi, plans)
+    bases = await async_base_sums(hass, nmi, statistics, hours[0])
+    for key, metadata in statistics.items():
         running = bases[key]
         rows: list[StatisticData] = []
         for hour in hours:
-            running += increments[hour][key]
+            running += increments[hour].get(key, 0.0)
             rows.append(StatisticData(start=hour, state=round(running, 6), sum=round(running, 6)))
-        async_add_external_statistics(hass, statistic_metadata(nmi, key), rows)
+        async_add_external_statistics(hass, metadata, rows)
     await get_instance(hass).async_block_till_done()
     return hours[0], hours[-1], len(hours)

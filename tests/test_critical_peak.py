@@ -1,23 +1,18 @@
-"""GloBird critical peak events: export during one earns $1/kWh on top of feed-in."""
+"""Critical peak events: export during one earns the plan's event price on top of feed-in."""
 
 from datetime import UTC, date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
 from custom_components.sapn.const import DOMAIN, NEM_TIME
-from custom_components.sapn.tariff import (
-    CRITICAL_PEAK_LINE,
-    bill_report,
-    hourly_increments,
-    price_intervals,
-)
+from custom_components.sapn.tariff import bill_report, hourly_increments
 
+from .common import ADL, globird, meter, price
 from .test_import import all_sums, backfill, entry  # noqa: F401  (entry is a fixture)
 
-ADL = ZoneInfo("Australia/Adelaide")
+CRITICAL_PEAK_LINE = "Critical Peak - Export ($1/kWh)"
 STEP = timedelta(minutes=5)
 DAY = date(2026, 11, 12)
 # 17:00 to 19:00 in Adelaide daylight time, inside NEM12 date 12 Nov.
@@ -35,8 +30,8 @@ def lines(report) -> dict[str, dict]:
 
 
 def test_export_inside_the_event_earns_a_dollar_on_top_of_feed_in():
-    with_event = bill_report(price_intervals(nem_day(), ADL, [EVENT]), DAY, DAY)
-    without = bill_report(price_intervals(nem_day(), ADL), DAY, DAY)
+    with_event = bill_report(price(nem_day(), events=[EVENT]), DAY, DAY)
+    without = bill_report(price(nem_day()), DAY, DAY)
     line = lines(with_event)[CRITICAL_PEAK_LINE]
     # Two hours of 5-minute intervals: 24 x 0.01 kWh. Start inclusive, end exclusive.
     assert (line["quantity"], line["unit"], line["rate"], line["total"]) == (0.24, "kWh", -1.0, -0.24)
@@ -51,24 +46,24 @@ def test_export_inside_the_event_earns_a_dollar_on_top_of_feed_in():
 
 
 def test_no_line_without_critical_peak_export():
-    report = bill_report(price_intervals(nem_day(), ADL), DAY, DAY)
+    report = bill_report(price(nem_day()), DAY, DAY)
     assert CRITICAL_PEAK_LINE not in lines(report)
     assert report["critical_peak"] == {"export_kwh": 0.0, "events": []}
     # An event with no export lists the event but adds no line, as GloBird does.
-    quiet = bill_report(price_intervals(nem_day(export=0.0), ADL, [EVENT]), DAY, DAY)
+    quiet = bill_report(price(nem_day(export=0.0), events=[EVENT]), DAY, DAY)
     assert CRITICAL_PEAK_LINE not in lines(quiet)
     assert len(quiet["critical_peak"]["events"]) == 1
 
 
 def test_events_outside_the_period_are_not_listed():
     other_day = (EVENT[0] + timedelta(days=3), EVENT[1] + timedelta(days=3))
-    report = bill_report(price_intervals(nem_day(), ADL, [other_day]), DAY, DAY)
+    report = bill_report(price(nem_day(), events=[other_day]), DAY, DAY)
     assert report["critical_peak"] == {"export_kwh": 0.0, "events": []}
 
 
 def test_hourly_statistics_carry_the_credit():
-    with_event = hourly_increments(price_intervals(nem_day(), ADL, [EVENT]), ADL)
-    without = hourly_increments(price_intervals(nem_day(), ADL), ADL)
+    with_event = hourly_increments(price(nem_day(), events=[EVENT]), ADL)
+    without = hourly_increments(price(nem_day()), ADL)
     assert sum(h["export_critical_peak"] for h in with_event.values()) == pytest.approx(0.24)
     assert sum(h["critical_peak_credit"] for h in with_event.values()) == pytest.approx(0.24)
     assert sum(h["bill_total"] for h in with_event.values()) == pytest.approx(
@@ -77,6 +72,17 @@ def test_hourly_statistics_carry_the_credit():
     credited = sorted(hour for hour, h in with_event.items() if h["critical_peak_credit"])
     assert credited[0] == EVENT[0].astimezone(UTC).replace(minute=0)  # 17:00 ACDT sits in the 06:00 UTC hour
     assert credited[-1] < EVENT[1].astimezone(UTC)
+
+
+def test_the_event_price_comes_from_the_plan():
+    cheaper = [{**globird()[0], "event_rate": 0.45}]
+    line = lines(bill_report(price(nem_day(), cheaper, [EVENT]), DAY, DAY))["Critical Peak - Export ($0.45/kWh)"]
+    assert (line["quantity"], line["rate"], line["total"]) == (0.24, -0.45, -0.11)
+    # Without one, an event is still listed but nothing about the bill changes.
+    without = [{key: value for key, value in globird()[0].items() if key != "event_rate"}]
+    report = bill_report(price(nem_day(), without, [EVENT]), DAY, DAY)
+    assert report["lines"] == bill_report(price(nem_day(), without), DAY, DAY)["lines"]
+    assert report["critical_peak"]["export_kwh"] == 0 and len(report["critical_peak"]["events"]) == 1
 
 
 async def call(hass, service: str, data: dict) -> None:
@@ -140,3 +146,16 @@ async def test_future_event_is_saved_without_data(hass, entry, nem12_text):  # n
 async def test_bad_requests_are_rejected(hass, entry, service, data, message):  # noqa: F811
     with pytest.raises(ServiceValidationError, match=message):
         await hass.services.async_call(DOMAIN, service, data, blocking=True)
+
+
+async def test_an_event_needs_a_plan_that_pays_for_it(hass):
+    without = {key: value for key, value in globird()[0].items() if key != "event_rate"}
+    unpaid = meter(plans=[without])
+    unpaid.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(unpaid.entry_id)
+    with pytest.raises(ServiceValidationError, match="critical peak export price"):
+        await hass.services.async_call(
+            DOMAIN, "add_critical_peak",
+            {"start": "2026-09-20 18:00:00", "end": "2026-09-20 19:00:00"}, blocking=True,
+        )
+    assert unpaid.runtime_data.critical_peaks == []

@@ -147,32 +147,36 @@ def nmis_match(wanted: str, found: str) -> bool:
 
 
 def nem12_days(
-    channels: list[Channel], nmi: str, import_suffix: str, export_suffix: str
+    channels: list[Channel], nmi: str, controlled_load: str = ""
 ) -> dict[date, dict]:
-    """Group one meter's import and export values by NEM12 date.
+    """Group one meter's energy by NEM12 date.
 
     Returns {date: {"step": minutes, "imp": [...], "exp": [...]}} with None for
-    intervals the file did not supply.
+    intervals the file did not supply. "imp" adds up the E registers (energy from
+    the grid) and "exp" the B registers (energy sent to it). The E register named
+    by `controlled_load` is billed at its own rate, so it goes in "cl" instead,
+    which only days that have it carry. Where registers differ in interval length,
+    the longer intervals are spread evenly over the shortest.
     """
-    selected = [c for c in channels if nmis_match(nmi, c.nmi)]
-    imp = [c for c in selected if c.suffix == import_suffix.upper()]
-    exp = [c for c in selected if c.suffix == export_suffix.upper()]
-    if not imp and not exp:
+    selected = [c for c in channels if nmis_match(nmi, c.nmi) and c.suffix[:1] in ("E", "B")]
+    if not selected:
         found = sorted({f"{c.nmi}/{c.suffix}" for c in channels})
-        raise Nem12Error(
-            f"No {import_suffix}/{export_suffix} data for NMI {nmi}. File has {found}."
-        )
+        raise Nem12Error(f"No energy data for NMI {nmi}. File has {found}.")
     days: dict[date, dict] = {}
-    for kind, group in (("imp", imp), ("exp", exp)):
-        for channel in group:
-            step = channel.interval_minutes
-            count = 1440 // step
-            for start, value in channel.values.items():
-                entry = days.setdefault(
-                    start.date(), {"step": step, "imp": [None] * count, "exp": [None] * count}
-                )
-                if entry["step"] != step:
-                    raise Nem12Error(f"Mixed interval lengths on {start.date()}")
-                slot = (start.hour * 60 + start.minute) // step
-                entry[kind][slot] = value
+    for channel in sorted(selected, key=lambda channel: channel.interval_minutes):
+        kind = "exp" if channel.suffix.startswith("B") else "imp"
+        if channel.suffix == controlled_load.strip().upper():
+            kind = "cl"
+        for start, value in channel.values.items():
+            # The shortest intervals come first, so they set each date's step.
+            step = days.setdefault(start.date(), {"step": channel.interval_minutes})["step"]
+            entry, count = days[start.date()], 1440 // step
+            parts, rest = divmod(channel.interval_minutes, step)
+            if rest:
+                raise Nem12Error(f"Mixed interval lengths on {start.date()}")
+            for register in ("imp", "exp", kind):
+                entry.setdefault(register, [None] * count)
+            first = (start.hour * 60 + start.minute) // step
+            for slot in range(first, first + parts):
+                entry[kind][slot] = (entry[kind][slot] or 0.0) + value / parts
     return days

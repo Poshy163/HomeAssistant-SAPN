@@ -15,6 +15,19 @@
           "nmi": "NMI"
         }
       },
+      "billing": {
+        "title": "Your billing cycle",
+        "description": "For the sensors that follow your bill. If you don't know the start yet, leave it empty and enter it later in the settings.",
+        "data": {
+          "cycle_start": "Billing cycle start",
+          "cycle_length": "Billing cycle length",
+          "cycle_unit": "Billing cycle unit"
+        },
+        "data_description": {
+          "cycle_start": "The first day of any past or future bill, for example the start date printed on your last one.",
+          "cycle_length": "How much time each bill covers, for example 1 month, 3 months or 28 days."
+        }
+      },
       "reauth_confirm": {
         "title": "Sign in to SAPN again",
         "description": "SAPN rejected the saved password for {email}.",
@@ -27,11 +40,97 @@
       "invalid_auth": "SAPN rejected the email or password, or asked for an extra verification step.",
       "cannot_connect": "Could not reach the SAPN portal.",
       "no_nmis": "This SAPN account has no meters.",
+      "invalid_cycle": "Use 7 to 366 days, or 1 to 12 months.",
       "unknown": "Unexpected error. Check the Home Assistant log."
     },
     "abort": {
       "already_configured": "This meter is already set up.",
       "reauth_successful": "Signed in to SAPN again."
+    }
+  },
+  "config_subentries": {
+    "plan": {
+      "initiate_flow": {
+        "user": "Add electricity plan",
+        "reconfigure": "Change electricity plan"
+      },
+      "entry_type": "Electricity plan",
+      "step": {
+        "user": {
+          "title": "Add your electricity plan",
+          "description": "Your plan's prices turn the meter data into costs and a bill. Pick the closest match: you can change everything on the next screen. Without a plan you still get your usage in kWh.",
+          "data": {
+            "start_from": "Start from"
+          }
+        },
+        "single_rate": {
+          "title": "One price all day",
+          "description": "Enter prices in dollars including GST, so 36.3 cents is 0.363.",
+          "data": {
+            "name": "Plan name",
+            "start_date": "First day on this plan",
+            "daily_charge": "Daily supply charge",
+            "usage_rate": "Usage price",
+            "feed_in_rate": "Solar feed-in price"
+          },
+          "data_description": {
+            "start_date": "Leave empty to use this plan for all your data. When you change plans, add the new one with its first day: earlier days keep their prices.",
+            "feed_in_rate": "What you are paid for each kWh you export. Leave empty without solar."
+          }
+        },
+        "details": {
+          "title": "Electricity plan",
+          "description": "Enter prices in dollars including GST, so 36.3 cents is 0.363.\n\nTogether, the usage prices must cover the whole week. Leave the times of one of them empty to cover all other times.\n\nFeed-in prices are what you are paid for each kWh you export. Remove them if you have no solar.",
+          "data": {
+            "name": "Plan name",
+            "start_date": "First day on this plan",
+            "daily_charge": "Daily supply charge",
+            "usage": "Usage prices",
+            "feed_in": "Solar feed-in prices"
+          },
+          "data_description": {
+            "start_date": "Leave empty to use this plan for all your data. When you change plans, add the new one with its first day: earlier days keep their prices."
+          },
+          "sections": {
+            "extras": {
+              "name": "Hot water, bonuses, credits and discount",
+              "description": "Only fill in what your plan has. Controlled load is a circuit metered on its own, such as off-peak hot water: without a price here, it is billed at your usage prices. An export bonus is paid on top of the feed-in price at certain times. A daily credit is for each day you use less than a limit from the grid at certain times.",
+              "data": {
+                "controlled_load": "Controlled load prices",
+                "export_bonus": "Export bonuses",
+                "daily_credits": "Daily credits",
+                "event_rate": "Critical peak export price",
+                "discount": "Discount"
+              },
+              "data_description": {
+                "event_rate": "Paid on top of the feed-in price for export during events you add with the action Add critical peak event.",
+                "discount": "Taken off supply and usage, for example for paying on time."
+              }
+            }
+          }
+        }
+      },
+      "error": {
+        "no_name": "Every plan, price and credit needs a name.",
+        "daily_charge": "Enter the daily supply charge in dollars, for example 1.1, or 0 if there is none.",
+        "no_usage": "Enter at least one usage price.",
+        "no_price": "Enter a price for {name}.",
+        "cents": "The price for {name} is too high to be in dollars. If it is in cents, divide it by 100.",
+        "bad_times": "Cannot read the times of {name}: {times}. Write them like 6am-10am, 4pm-11pm.",
+        "overlap": "{first} and {second} both cover {time}. Change the times of one of them.",
+        "gap": "No price covers {time}. Leave the times of one price empty to cover all other times.",
+        "two_others": "{first} and {second} both have no times. Only one of them can cover all other times.",
+        "daily_amount": "{name} needs both a daily amount and the price after it, or neither.",
+        "same_name": "Two prices are called {name}. Give one another name, or make both the same price at different times.",
+        "name_taken": "The name {name} is used twice. Change one of them.",
+        "reserved_name": "The integration uses the name {name} itself. Choose another.",
+        "bad_credit_times": "{name} needs one time range that does not cross midnight, like 6pm-9pm.",
+        "credit_amounts": "{name} needs an amount and a kWh limit.",
+        "same_start": "{name} starts on the same day. Give one of the two plans another first day."
+      },
+      "abort": {
+        "reconfigure_successful": "Plan saved. Costs already recorded are being updated."
+      }
     }
   },
   "options": {
@@ -42,64 +141,165 @@
           "days_back": "Days re-imported on each run",
           "run_times": "Run times",
           "cycle_start": "Billing cycle start",
-          "cycle_days": "Billing cycle length (days)",
-          "four4free_start": "First day on FOUR4FREE"
+          "cycle_length": "Billing cycle length",
+          "cycle_unit": "Billing cycle unit",
+          "controlled_load_register": "Controlled load register"
         },
         "data_description": {
           "days_back": "Each scheduled run re-imports this many days, so SAPN's corrections replace estimated reads.",
           "run_times": "Local times to fetch, comma separated, for example 10:15,22:15.",
-          "cycle_start": "Any past or future first day of a bill, for example the start date printed on your last invoice.",
-          "cycle_days": "GloBird bills every 28 days.",
-          "four4free_start": "The effective date in GloBird's FOUR4FREE plan documents. Earlier days are priced on ZEROHERO. Leave empty if you are staying on ZEROHERO."
+          "cycle_start": "The first day of any past or future bill, for example the start date printed on your last one. The sensors for a billing cycle need it.",
+          "cycle_length": "How much time each bill covers, for example 1 month, 3 months or 28 days.",
+          "controlled_load_register": "The register of a separately metered circuit, such as off-peak hot water. This is usually E2. Leave empty to treat every register as normal usage. Applies to data downloaded from now on."
         }
       }
     },
     "error": {
-      "invalid_run_times": "Use HH:MM values separated by commas, for example 10:15,22:15."
+      "invalid_run_times": "Use HH:MM values separated by commas, for example 10:15,22:15.",
+      "invalid_cycle": "Use 7 to 366 days, or 1 to 12 months.",
+      "invalid_register": "Use E and one more character, for example E2."
+    }
+  },
+  "selector": {
+    "start_from": {
+      "options": {
+        "single_rate": "One price all day",
+        "time_of_use": "Prices by time of day",
+        "globird_zerohero": "GloBird ZEROHERO (SA)",
+        "globird_four4free": "GloBird FOUR4FREE (SA)"
+      }
+    },
+    "cycle_unit": {
+      "options": {
+        "days": "Days",
+        "months": "Months"
+      }
+    },
+    "weekday": {
+      "options": {
+        "mon": "Monday",
+        "tue": "Tuesday",
+        "wed": "Wednesday",
+        "thu": "Thursday",
+        "fri": "Friday",
+        "sat": "Saturday",
+        "sun": "Sunday"
+      }
+    },
+    "rate": {
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "For example Peak. It also names the sensor and the statistic."
+        },
+        "rate": {
+          "name": "Price"
+        },
+        "times": {
+          "name": "Times",
+          "description": "For example 6am-10am, 4pm-11pm. Leave empty for all other times."
+        },
+        "days": {
+          "name": "Days",
+          "description": "Leave empty for every day."
+        },
+        "daily_kwh": {
+          "name": "Daily amount at this price",
+          "description": "Only if the price changes after so many kWh in a day."
+        },
+        "rate_after": {
+          "name": "Price after the daily amount"
+        },
+        "bill_name": {
+          "name": "Name on your bill",
+          "description": "Only if it differs."
+        }
+      }
+    },
+    "bonus": {
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "It also names the sensor and the statistic."
+        },
+        "rate": {
+          "name": "Extra price"
+        },
+        "times": {
+          "name": "Times",
+          "description": "For example 6pm-9pm. Leave empty for all day."
+        },
+        "days": {
+          "name": "Days",
+          "description": "Leave empty for every day."
+        },
+        "daily_kwh": {
+          "name": "Most kWh a day",
+          "description": "Leave empty if there is no limit."
+        },
+        "rate_after": {
+          "name": "Extra price after that",
+          "description": "Leave empty if the bonus stops there."
+        },
+        "bill_name": {
+          "name": "Name on your bill",
+          "description": "Only if it differs."
+        }
+      }
+    },
+    "daily_credit": {
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "It also names the sensors and the statistic."
+        },
+        "amount": {
+          "name": "Credit for each day"
+        },
+        "times": {
+          "name": "Times",
+          "description": "One time range, for example 6pm-9pm."
+        },
+        "limit_kwh": {
+          "name": "Limit",
+          "description": "You earn the credit by using less than this from the grid over the whole time range."
+        },
+        "bill_name": {
+          "name": "Name on your bill",
+          "description": "Only if it differs."
+        }
+      }
     }
   },
   "entity": {
     "sensor": {
       "import_this_cycle": { "name": "Grid import this cycle" },
       "export_this_cycle": { "name": "Grid export this cycle" },
-      "peak_import_this_cycle": { "name": "Peak import this cycle" },
-      "offpeak_import_this_cycle": { "name": "Free offpeak import this cycle" },
-      "shoulder_import_this_cycle": { "name": "Shoulder import this cycle" },
+      "rate_import_this_cycle": { "name": "{rate} import this cycle" },
       "paid_export_this_cycle": { "name": "Paid export this cycle" },
       "unpaid_export_this_cycle": { "name": "Unpaid export this cycle" },
-      "super_export_this_cycle": { "name": "Super export this cycle" },
+      "bonus_export_this_cycle": { "name": "{bonus} export this cycle" },
       "import_cost_this_cycle": { "name": "Import cost this cycle" },
       "export_credit_this_cycle": { "name": "Export credit this cycle" },
       "supply_charge_this_cycle": { "name": "Supply charge this cycle" },
-      "zerohero_credit_this_cycle": { "name": "ZeroHero credit this cycle" },
       "critical_peak_credit_this_cycle": { "name": "Critical peak credit this cycle" },
+      "discount_this_cycle": { "name": "Discount this cycle" },
+      "credit_this_cycle": { "name": "{credit} credit this cycle" },
+      "credit_days_this_cycle": { "name": "{credit} days this cycle" },
+      "credit_latest_day": {
+        "name": "{credit} latest day",
+        "state": { "earned": "Earned", "missed": "Missed", "pending": "Pending" }
+      },
+      "credit_import_latest_day": { "name": "{credit} grid draw latest day" },
       "latest_complete_day": { "name": "Latest complete day" },
       "import_latest_day": { "name": "Grid import latest day" },
       "export_latest_day": { "name": "Grid export latest day" },
       "cost_latest_day": { "name": "Cost latest day" },
-      "zerohero_latest_day": {
-        "name": "ZeroHero latest day",
-        "state": { "earned": "Earned", "missed": "Missed", "pending": "Pending" }
-      },
-      "zerohero_import_latest_day": { "name": "ZeroHero grid draw latest day" },
-      "data_through": {
-        "name": "Data up to"
-      },
-      "last_success": {
-        "name": "Last successful import"
-      },
-      "bill_this_cycle": {
-        "name": "Bill this cycle"
-      },
-      "projected_bill": {
-        "name": "Projected bill"
-      },
-      "last_bill": {
-        "name": "Last bill"
-      },
-      "zerohero_this_cycle": {
-        "name": "ZeroHero days this cycle"
-      }
+      "bill_this_cycle": { "name": "Bill this cycle" },
+      "projected_bill": { "name": "Projected bill" },
+      "last_bill": { "name": "Last bill" },
+      "data_through": { "name": "Data up to" },
+      "last_success": { "name": "Last successful import" }
     }
   },
   "services": {
@@ -117,7 +317,7 @@
         },
         "download": {
           "name": "Download",
-          "description": "Turn off to rebuild the statistics from data already stored, for example after editing the plan rates."
+          "description": "Turn off to rebuild the statistics from data already stored."
         }
       }
     },
@@ -137,7 +337,7 @@
     },
     "bill_report": {
       "name": "Bill report",
-      "description": "Rebuild GloBird's invoice lines, GST and ZeroHero days for a billing period from stored SAPN data.",
+      "description": "Rebuild the lines, GST and daily credits of a bill for any period, from the stored data and your electricity plans.",
       "fields": {
         "config_entry_id": {
           "name": "Meter",
@@ -155,7 +355,7 @@
     },
     "add_critical_peak": {
       "name": "Add critical peak event",
-      "description": "Record a GloBird critical peak event. Export during it earns $1/kWh on top of the normal feed-in, and the statistics are rebuilt from that day. Adding an event with the same start replaces it.",
+      "description": "Record an event your retailer announced. Export during it earns your plan's critical peak export price on top of the feed-in, and the statistics are rebuilt from that day. Adding an event with the same start replaces it.",
       "fields": {
         "config_entry_id": {
           "name": "Meter",
